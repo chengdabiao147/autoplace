@@ -65,12 +65,14 @@ DEFAULT_IGNORE = [
 
 DEFAULT_CONFIG = {
     "enabled": True,
-    "default_target": "secondary",
-    "default_maximize": True,
+    # 兜底值取最保守的一套：配置文件损坏/手改出错时回落到这里，
+    # 不能出现"悄悄开自启 + 接管全桌面"这种像流氓软件的行为。
+    "default_target": "none",
+    "default_maximize": False,
     "rules": {},
     "ignore_exe": DEFAULT_IGNORE,
     "recheck_ms": [300, 900],
-    "autostart": True,
+    "autostart": False,
 }
 
 
@@ -529,7 +531,7 @@ class Engine:
 
             maximize = rule.get("maximize")
             if maximize is None:
-                maximize = self.cfg.get("default_maximize", True)
+                maximize = self.cfg.get("default_maximize", False)
 
             cur = winapi.window_monitor_index(hwnd, self.get_monitors())
             already = (cur == mon["index"] and
@@ -760,7 +762,7 @@ class App:
         self.engine.start_worker()
         if not self.hook.install():
             log("窗口事件钩子安装失败，自动定位可能不生效")
-        if self.engine.cfg.get("autostart", True):
+        if self.engine.cfg.get("autostart", False):
             set_autostart(True)          # 幂等刷新，保证自启命令跟当前启动方式一致
         if "--debug" not in sys.argv and "--no-watchdog" not in sys.argv:
             self.start_keepalive()
