@@ -1,0 +1,735 @@
+"""AutoPlace 的 Win32 底层封装（纯 ctypes，零第三方依赖）。
+
+提供：
+- DPI 感知设置（Per-Monitor V2，避免多屏缩放坐标错乱）
+- 显示器枚举（含真实工作区，不写死分辨率）
+- 顶层窗口枚举（含 exe 路径）
+- 窗口移动到指定显示器工作区并最大化
+- 隐藏消息窗口 + 托盘图标 + 右键菜单
+- 全局窗口显示事件钩子
+"""
+
+import ctypes
+from ctypes import (WINFUNCTYPE, POINTER, Structure, Union, byref, sizeof,
+                    c_void_p, c_int, c_uint, c_long, c_ulong, c_wchar, c_wchar_p)
+from ctypes import wintypes
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+# ---------------------------------------------------------------- 常量
+
+HWND_MESSAGE = c_void_p(-3)
+GW_OWNER = 4
+GA_ROOT = 2
+GWL_EXSTYLE = -20
+GWL_STYLE = -16
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+WS_CAPTION = 0x00C00000
+
+SW_HIDE = 0
+SW_SHOWNORMAL = 1
+SW_SHOWNOACTIVATE = 4
+SW_SHOW = 5
+SW_MINIMIZE = 6
+SW_RESTORE = 9
+SW_MAXIMIZE = 3
+
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
+
+MONITORINFOF_PRIMARY = 1
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+MAX_PATH = 260
+
+WM_APP = 0x8000
+WM_TRAY = WM_APP + 1
+WM_COMMAND = 0x0111
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONUP = 0x0205
+
+NIM_ADD = 0
+NIM_MODIFY = 1
+NIM_DELETE = 2
+NIF_MESSAGE = 0x01
+NIF_ICON = 0x02
+NIF_TIP = 0x04
+
+TPM_LEFTALIGN = 0x0000
+TPM_RIGHTBUTTON = 0x0002
+TPM_RETURNCMD = 0x0100
+
+MF_STRING = 0x0000
+MF_GRAYED = 0x0001
+MF_CHECKED = 0x0008
+MF_SEPARATOR = 0x0800
+MF_POPUP = 0x0010
+
+IDI_APPLICATION = 32512
+IMAGE_ICON = 1
+LR_SHARED = 0x8000
+
+EVENT_OBJECT_SHOW = 0x8002
+EVENT_OBJECT_NAMECHANGE = 0x800C
+EVENT_OBJECT_CREATE = 0x8000
+WINEVENT_OUTOFCONTEXT = 0x0000
+WINEVENT_SKIPOWNPROCESS = 0x0002
+OBJID_WINDOW = 0
+
+PROCESS_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = c_void_p(-4)
+
+DIB_RGB_COLORS = 0
+BI_RGB = 0
+
+# ---------------------------------------------------------------- 结构
+
+
+class RECT(Structure):
+    _fields_ = [("left", c_long), ("top", c_long), ("right", c_long), ("bottom", c_long)]
+
+
+class POINT(Structure):
+    _fields_ = [("x", c_long), ("y", c_long)]
+
+
+class MONITORINFOEXW(Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", wintypes.DWORD),
+        ("szDevice", c_wchar * 32),
+    ]
+
+
+class GUID(Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class NOTIFYICONDATAW(Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", ctypes.c_uint),
+        ("uFlags", ctypes.c_uint),
+        ("uCallbackMessage", ctypes.c_uint),
+        ("hIcon", wintypes.HICON),
+        ("szTip", c_wchar * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", c_wchar * 256),
+        ("uVersion", ctypes.c_uint),
+        ("szInfoTitle", c_wchar * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", GUID),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+class WNDCLASSEXW(Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint),
+        ("style", ctypes.c_uint),
+        ("lpfnWndProc", c_void_p),
+        ("cbClsExtra", c_int),
+        ("cbWndExtra", c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", c_wchar_p),
+        ("lpszClassName", c_wchar_p),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+
+class MSG(Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("message", ctypes.c_uint),
+        ("wParam", wintypes.WPARAM),
+        ("lParam", wintypes.LPARAM),
+        ("time", wintypes.DWORD),
+        ("pt", POINT),
+    ]
+
+
+class BITMAPINFOHEADER(Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", c_long),
+        ("biHeight", c_long),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", c_long),
+        ("biYPelsPerMeter", c_long),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class ICONINFO(Structure):
+    _fields_ = [
+        ("fIcon", wintypes.BOOL),
+        ("xHotspot", wintypes.DWORD),
+        ("yHotspot", wintypes.DWORD),
+        ("hbmMask", wintypes.HBITMAP),
+        ("hbmColor", wintypes.HBITMAP),
+    ]
+
+
+MONITORENUMPROC = WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                              POINTER(RECT), wintypes.LPARAM)
+WNDENUMPROC = WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+WNDPROC = WINFUNCTYPE(wintypes.LPARAM, wintypes.HWND, ctypes.c_uint,
+                      wintypes.WPARAM, wintypes.LPARAM)
+EVENTPROC = WINFUNCTYPE(None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND,
+                        c_long, c_long, wintypes.DWORD, wintypes.DWORD)
+
+# ---------------------------------------------------------------- 原型
+
+user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, c_void_p, MONITORENUMPROC, wintypes.LPARAM]
+user32.EnumDisplayMonitors.restype = wintypes.BOOL
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, POINTER(MONITORINFOEXW)]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+user32.EnumWindows.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = c_int
+user32.GetWindowTextW.argtypes = [wintypes.HWND, c_wchar_p, c_int]
+user32.GetWindowTextW.restype = c_int
+user32.GetClassNameW.argtypes = [wintypes.HWND, c_wchar_p, c_int]
+user32.GetClassNameW.restype = c_int
+user32.GetWindow.argtypes = [wintypes.HWND, ctypes.c_uint]
+user32.GetWindow.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetWindowLongW.argtypes = [wintypes.HWND, c_int]
+user32.GetWindowLongW.restype = c_long
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, c_int, c_int, c_int, c_int, ctypes.c_uint]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.IsZoomed.argtypes = [wintypes.HWND]
+user32.IsZoomed.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = wintypes.HMONITOR
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.GetSystemMetrics.argtypes = [c_int]
+user32.GetSystemMetrics.restype = c_int
+
+user32.RegisterClassExW.argtypes = [POINTER(WNDCLASSEXW)]
+user32.RegisterClassExW.restype = wintypes.WORD
+user32.CreateWindowExW.argtypes = [wintypes.DWORD, c_wchar_p, c_wchar_p, wintypes.DWORD,
+                                   c_int, c_int, c_int, c_int, wintypes.HWND,
+                                   wintypes.HMENU, wintypes.HINSTANCE, c_void_p]
+user32.CreateWindowExW.restype = wintypes.HWND
+user32.DefWindowProcW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+user32.DefWindowProcW.restype = wintypes.LPARAM
+user32.RegisterWindowMessageW.argtypes = [c_wchar_p]
+user32.RegisterWindowMessageW.restype = ctypes.c_uint
+user32.DestroyWindow.argtypes = [wintypes.HWND]
+
+user32.CreatePopupMenu.restype = wintypes.HMENU
+user32.AppendMenuW.argtypes = [wintypes.HMENU, ctypes.c_uint, wintypes.WPARAM, c_wchar_p]
+user32.AppendMenuW.restype = wintypes.BOOL
+user32.TrackPopupMenu.argtypes = [wintypes.HMENU, ctypes.c_uint, c_int, c_int, c_int,
+                                  wintypes.HWND, c_void_p]
+user32.TrackPopupMenu.restype = c_int
+user32.DestroyMenu.argtypes = [wintypes.HMENU]
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+
+user32.GetMessageW.argtypes = [POINTER(MSG), wintypes.HWND, ctypes.c_uint, ctypes.c_uint]
+user32.GetMessageW.restype = c_int
+user32.PeekMessageW.argtypes = [POINTER(MSG), wintypes.HWND, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+user32.PeekMessageW.restype = wintypes.BOOL
+user32.TranslateMessage.argtypes = [POINTER(MSG)]
+user32.DispatchMessageW.argtypes = [POINTER(MSG)]
+user32.PostQuitMessage.argtypes = [c_int]
+user32.PostMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+user32.GetCursorPos.argtypes = [POINTER(POINT)]
+
+user32.LoadIconW.argtypes = [wintypes.HINSTANCE, c_void_p]
+user32.LoadIconW.restype = wintypes.HICON
+user32.DestroyIcon.argtypes = [wintypes.HICON]
+
+user32.SetWinEventHook.argtypes = [ctypes.c_uint, ctypes.c_uint, wintypes.HMODULE,
+                                   EVENTPROC, wintypes.DWORD, wintypes.DWORD, ctypes.c_uint]
+user32.SetWinEventHook.restype = wintypes.HANDLE
+user32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+user32.UnhookWinEvent.restype = wintypes.BOOL
+
+shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, POINTER(NOTIFYICONDATAW)]
+shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                               c_wchar_p, POINTER(wintypes.DWORD)]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.GetModuleHandleW.argtypes = [c_wchar_p]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+user32.SetProcessDpiAwarenessContext.argtypes = [c_void_p]
+user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+
+# 自绘图标用到的 GDI 接口——64 位下必须显式声明 restype，否则句柄会被截断
+user32.GetDC.argtypes = [wintypes.HWND]
+user32.GetDC.restype = wintypes.HDC
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user32.ReleaseDC.restype = c_int
+user32.CreateIconIndirect.argtypes = [POINTER(ICONINFO)]
+user32.CreateIconIndirect.restype = wintypes.HICON
+
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.CreateDIBSection.argtypes = [wintypes.HDC, POINTER(BITMAPINFOHEADER),
+                                   wintypes.DWORD, POINTER(c_void_p),
+                                   wintypes.HANDLE, wintypes.DWORD]
+gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+gdi32.CreateBitmap.argtypes = [c_int, c_int, ctypes.c_uint, ctypes.c_uint, c_void_p]
+gdi32.CreateBitmap.restype = wintypes.HBITMAP
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.DeleteObject.restype = wintypes.BOOL
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
+gdi32.DeleteDC.restype = wintypes.BOOL
+
+
+def enable_dpi_awareness():
+    """Per-Monitor V2；失败时退回旧接口。多屏缩放不同时这步是必须的。"""
+    try:
+        if user32.SetProcessDpiAwarenessContext(
+                PROCESS_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
+            return True
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return True
+    except Exception:
+        try:
+            user32.SetProcessDPIAware()
+            return True
+        except Exception:
+            return False
+
+
+# ---------------------------------------------------------------- 显示器
+
+def list_monitors():
+    """返回显示器列表（按虚拟桌面从左到右排序）。
+
+    每项：index / device / primary / work=(l,t,r,b) / rect=(l,t,r,b) / w / h
+    work 是扣除任务栏后的可用区，窗口定位一律用它。
+    """
+    found = []
+
+    def _cb(hmon, hdc, lprc, data):
+        mi = MONITORINFOEXW()
+        mi.cbSize = sizeof(MONITORINFOEXW)
+        if user32.GetMonitorInfoW(hmon, byref(mi)):
+            work = mi.rcWork
+            rect = mi.rcMonitor
+            found.append({
+                "device": mi.szDevice,
+                "primary": bool(mi.dwFlags & MONITORINFOF_PRIMARY),
+                "work": (work.left, work.top, work.right, work.bottom),
+                "rect": (rect.left, rect.top, rect.right, rect.bottom),
+                "w": work.right - work.left,
+                "h": work.bottom - work.top,
+            })
+        return True
+
+    user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(_cb), 0)
+    found.sort(key=lambda m: (m["rect"][0], m["rect"][1]))
+    for i, m in enumerate(found):
+        m["index"] = i
+    return found
+
+
+# ---------------------------------------------------------------- 进程
+
+def process_path(pid):
+    """取进程完整路径；权限不足返回空串。"""
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(MAX_PATH * 2)
+        size = wintypes.DWORD(len(buf))
+        if kernel32.QueryFullProcessImageNameW(h, 0, buf, byref(size)):
+            return buf.value
+        return ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def is_elevated_process(pid):
+    """抢占式判断：能不能打开该进程的窗口（管理员进程普通权限动不了）。"""
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if h:
+        kernel32.CloseHandle(h)
+        return False
+    return True
+
+
+# ---------------------------------------------------------------- 窗口
+
+def list_windows(exclude_pids=()):
+    """枚举有标题的顶层可见窗口。
+
+    每项：hwnd / pid / exe（文件名）/ path / title / class
+    """
+    out = []
+    exclude = set(exclude_pids)
+
+    def _cb(hwnd, data):
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            if user32.GetWindow(hwnd, GW_OWNER):
+                return True
+            if user32.GetWindowTextLengthW(hwnd) <= 0:
+                return True
+            ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if ex & WS_EX_TOOLWINDOW and not (ex & WS_EX_APPWINDOW):
+                return True
+
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, byref(pid))
+            if pid.value in exclude:
+                return True
+
+            tbuf = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, tbuf, 512)
+            cbuf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cbuf, 256)
+            path = process_path(pid.value)
+            exe = path.rsplit("\\", 1)[-1] if path else ""
+
+            out.append({
+                "hwnd": int(hwnd or 0),
+                "pid": pid.value,
+                "path": path,
+                "exe": exe,
+                "title": tbuf.value,
+                "class": cbuf.value,
+            })
+        except Exception:
+            pass
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return out
+
+
+def move_to_workarea(hwnd, work, maximize=True):
+    """把窗口搬到 work 矩形（l,t,r,b）内并按需最大化。
+
+    已最大化的窗口必须先还原，否则 SetWindowPos 的尺寸会被系统忽略。
+    跨显示器时两块屏 DPI 不同，第一次 SetWindowPos 的尺寸会被按旧 DPI 放大，
+    所以非最大化的情况下连设两次，第二次才落在真实像素上。
+    """
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        if user32.IsZoomed(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+
+        l, t, r, b = work
+        flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+        user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t, flags)
+        if maximize:
+            user32.ShowWindow(hwnd, SW_MAXIMIZE)
+        else:
+            user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t,
+                                SWP_NOZORDER | SWP_NOACTIVATE)
+        return True
+    except Exception:
+        return False
+
+
+def window_monitor_index(hwnd, monitors):
+    """窗口当前落在哪个显示器上（按矩形中心点判定）。"""
+    mi = MONITORINFOEXW()
+    mi.cbSize = sizeof(MONITORINFOEXW)
+    hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    if not hmon or not user32.GetMonitorInfoW(hmon, byref(mi)):
+        return -1
+    for m in monitors:
+        if m["device"] == mi.szDevice:
+            return m["index"]
+    return -1
+
+
+def window_alive(hwnd):
+    """窗口句柄是否仍有效。"""
+    try:
+        return bool(user32.IsWindow(hwnd))
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 图标
+
+def make_solid_icon(color=(70, 120, 220), size=32):
+    """画一个纯色圆角方块图标，避免依赖外部 ico 文件。"""
+    try:
+        hdc_screen = user32.GetDC(None)
+        hdc = gdi32.CreateCompatibleDC(hdc_screen)
+
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = size
+        bmi.biHeight = -size  # 负数 = 自上而下
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = BI_RGB
+
+        bits = c_void_p()
+        hbm = gdi32.CreateDIBSection(hdc, byref(bmi), DIB_RGB_COLORS, byref(bits), None, 0)
+        r, g, b = color
+        buf = (ctypes.c_ubyte * (size * size * 4)).from_address(bits.value)
+        for y in range(size):
+            for x in range(size):
+                i = (y * size + x) * 4
+                buf[i + 0] = b
+                buf[i + 1] = g
+                buf[i + 2] = r
+                buf[i + 3] = 255
+
+        mask = gdi32.CreateBitmap(size, size, 1, 1, None)
+
+        ii = ICONINFO()
+        ii.fIcon = True
+        ii.hbmMask = mask
+        ii.hbmColor = hbm
+        hicon = user32.CreateIconIndirect(byref(ii))
+
+        gdi32.DeleteObject(hbm)
+        gdi32.DeleteObject(mask)
+        gdi32.DeleteDC(hdc)
+        user32.ReleaseDC(None, hdc_screen)
+        return hicon
+    except Exception:
+        return None
+
+
+def default_icon():
+    return user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
+
+
+# ---------------------------------------------------------------- 托盘
+
+class Tray:
+    """隐藏窗口 + 托盘图标 + 右键菜单。
+
+    用法：
+        tray = Tray("AutoPlace", on_command)
+        tray.set_tip("AutoPlace 运行中")
+        tray.run()          # 阻塞的消息循环
+    """
+
+    CLASS_NAME = "AutoPlaceHostWnd"
+
+    def __init__(self, tooltip, on_command):
+        self.on_command = on_command
+        self.hwnd = None
+        self._wndproc = WNDPROC(self._proc)   # 必须保住引用
+        self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
+        self.icon = make_solid_icon() or default_icon()
+        self.alive = True
+        self._build_window()
+        self._add_icon(tooltip)
+
+    def _build_window(self):
+        hinst = kernel32.GetModuleHandleW(None)
+        wc = WNDCLASSEXW()
+        wc.cbSize = sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = ctypes.cast(self._wndproc, c_void_p)
+        wc.hInstance = hinst
+        wc.lpszClassName = self.CLASS_NAME
+        user32.RegisterClassExW(byref(wc))
+        self.hwnd = user32.CreateWindowExW(0, self.CLASS_NAME, "AutoPlace", 0,
+                                           0, 0, 0, 0, HWND_MESSAGE, None, hinst, None)
+
+    def _nic(self, tooltip=""):
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = sizeof(NOTIFYICONDATAW)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = WM_TRAY
+        nid.hIcon = self.icon
+        nid.szTip = tooltip[:120]
+        return nid
+
+    def _add_icon(self, tooltip):
+        nid = self._nic(tooltip)
+        shell32.Shell_NotifyIconW(NIM_ADD, byref(nid))
+
+    def set_tip(self, tooltip):
+        if not self.hwnd:
+            return
+        nid = self._nic(tooltip)
+        shell32.Shell_NotifyIconW(NIM_MODIFY, byref(nid))
+
+    def _proc(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == WM_TRAY:
+                low = lparam & 0xFFFF
+                if low == WM_RBUTTONUP:
+                    self._popup()
+                elif low == WM_LBUTTONUP:
+                    self.on_command("show")
+                return 0
+            if msg == self.taskbar_created:
+                self._add_icon("AutoPlace 运行中")
+                return 0
+            if msg == WM_CLOSE:
+                self.stop()
+                return 0
+            if msg == WM_DESTROY:
+                user32.PostQuitMessage(0)
+                return 0
+        except Exception:
+            pass
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _popup(self):
+        """菜单项由外部 build_menu() 提供：(id, label, checked|None)。
+
+        checked=None 表示分隔线或禁用项；用 TPM_RETURNCMD 避免阻塞消息循环。
+        """
+        items = self.on_command("menu") or []
+        menu = user32.CreatePopupMenu()
+        cmds = {}
+        nid = 100
+        for label, checked in items:
+            if label == "-":
+                user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+                continue
+            flags = MF_STRING
+            if checked is None:
+                flags |= MF_GRAYED
+            elif checked:
+                flags |= MF_CHECKED
+            user32.AppendMenuW(menu, flags, nid, label)
+            cmds[nid] = label
+            nid += 1
+
+        pt = POINT()
+        user32.GetCursorPos(byref(pt))
+        user32.SetForegroundWindow(self.hwnd)
+        chosen = user32.TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                                       pt.x, pt.y, 0, self.hwnd, None)
+        user32.DestroyMenu(menu)
+        if chosen:
+            self.on_command(("pick", cmds.get(chosen, "")))
+
+    def stop(self):
+        self.alive = False
+        if self.hwnd:
+            nid = self._nic()
+            shell32.Shell_NotifyIconW(NIM_DELETE, byref(nid))
+            user32.DestroyWindow(self.hwnd)
+            self.hwnd = None
+
+    def run(self):
+        msg = MSG()
+        while self.alive and user32.GetMessageW(byref(msg), None, 0, 0) > 0:
+            try:
+                user32.TranslateMessage(byref(msg))
+                user32.DispatchMessageW(byref(msg))
+            except Exception:
+                pass
+
+    def quit(self):
+        self.stop()
+        try:
+            user32.PostQuitMessage(0)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- 事件钩子
+
+class ShowHook:
+    """监听顶层窗口显示事件。回调签名 callback(hwnd, event)。
+
+    注册两个钩子：
+      EVENT_OBJECT_SHOW       —— 窗口显示
+      EVENT_OBJECT_NAMECHANGE —— 标题变化。有些程序先显示空白窗口、稍后才设标题，
+                                 那一刻 SHOW 已过（且因无标题被丢弃），只靠这条兜住。
+
+    注意：OutOfContext 钩子要求注册线程持续泵消息，所以必须在 Tray.run()
+    所在的主线程里创建。
+    """
+
+    def __init__(self, callback):
+        self.callback = callback
+        self._proc = EVENTPROC(self._on_event)   # 保住引用
+        self.handle = None
+        self.handle_name = None
+
+    def _on_event(self, hook, event, hwnd, id_object, id_child, tid, ts):
+        if not hwnd or id_object != OBJID_WINDOW or id_child != 0:
+            return
+        # NAMECHANGE 对子控件（按钮、标签）也会触发，只认顶层窗口，
+        # 否则控件改个文字就会被当成窗口搬走。
+        if user32.GetAncestor(hwnd, GA_ROOT) != hwnd:
+            return
+        try:
+            self.callback(hwnd, event)
+        except Exception:
+            pass
+
+    def install(self):
+        flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        self.handle = user32.SetWinEventHook(
+            EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, self._proc, 0, 0, flags)
+        self.handle_name = user32.SetWinEventHook(
+            EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, self._proc, 0, 0, flags)
+        return bool(self.handle)
+
+    def uninstall(self):
+        for h in (self.handle, self.handle_name):
+            if h:
+                user32.UnhookWinEvent(h)
+        self.handle = None
+        self.handle_name = None
+
+
+def pump(timeout=0):
+    """在别的线程里手动泵一下消息（GUI 线程偶尔需要）。"""
+    msg = MSG()
+    while user32.PeekMessageW(byref(msg), None, 0, 0, 1):
+        user32.TranslateMessage(byref(msg))
+        user32.DispatchMessageW(byref(msg))

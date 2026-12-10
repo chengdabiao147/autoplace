@@ -1,0 +1,915 @@
+"""AutoPlace —— 按程序名把窗口固定打开在指定屏幕。
+
+MIT License. 零第三方依赖，只要求 Windows 10/11 + Python 3.9+。
+
+用法：
+    pythonw autoplace.py       # 常驻托盘（推荐）
+    python  autoplace.py --debug  # 前台运行并打印日志
+    pythonw autoplace.py --install / --uninstall   # 开机自启
+"""
+
+import ctypes
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import winreg
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE)
+
+import scanner            # noqa: E402
+import webui              # noqa: E402
+import winapi             # noqa: E402
+
+CONFIG_FILE = os.path.join(BASE, "config.json")
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APP_KEY = "AutoPlace"
+MUTEX_NAME = "Local\\AutoPlace_SingleInstance"
+
+MENU_SETTINGS = "设置…"
+MENU_RESET = "重新载入配置"
+MENU_TOGGLE = "启用自动定位"
+MENU_AUTOSTART = "开机自启"
+MENU_QUIT = "退出"
+
+# 保活相关文件，统一放在 %LOCALAPPDATA%\AutoPlace，不污染项目目录
+DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or BASE, "AutoPlace")
+ALIVE_MAIN = os.path.join(DATA_DIR, "autoplace.alive")    # 主进程心跳
+ALIVE_DOG = os.path.join(DATA_DIR, "watchdog.alive")      # 看护心跳
+MAIN_PID = os.path.join(DATA_DIR, "main.pid")
+DOG_PID = os.path.join(DATA_DIR, "watchdog.pid")
+DISABLED_FLAG = os.path.join(DATA_DIR, "disabled.flag")    # 存在 = 用户主动退出，看护别拉起
+EVENTS_LOG = os.path.join(DATA_DIR, "events.log")
+
+HEARTBEAT_SEC = 10
+GUARD_SEC = 15
+SWEEP_SEC = 60          # 巡检周期：只看没见过的窗口，兜住钩子漏掉的情况
+BOOT_SWEEP_DELAY = 1.0  # 启动后等这么久再补扫，让钩子和显示器枚举就绪
+
+# 这些进程的窗口不该被搬：系统壳、输入法候选框、UWP 容器
+DEFAULT_IGNORE = [
+    "applicationframehost.exe",
+    "textinputhost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "shellexperiencehost.exe",
+    "lockapp.exe",
+    "dwm.exe",
+    "conhost.exe",
+    "autoplace.py",
+]
+
+DEFAULT_CONFIG = {
+    "enabled": True,
+    "default_target": "secondary",
+    "default_maximize": True,
+    "rules": {},
+    "ignore_exe": DEFAULT_IGNORE,
+    "recheck_ms": [300, 900],
+    "autostart": True,
+}
+
+
+def log(msg):
+    if sys.stdout is None:      # pythonw 下没有 stdout
+        return
+    try:
+        print(msg, flush=True)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 保活辅助
+
+NO_WINDOW = 0x08000000
+
+
+def event(msg):
+    """只记启动 / 复活 / 退出 / 崩溃，单文件 200KB 滚动。"""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        if os.path.exists(EVENTS_LOG) and os.path.getsize(EVENTS_LOG) > 200 * 1024:
+            try:
+                os.replace(EVENTS_LOG, EVENTS_LOG + ".1")
+            except OSError:
+                pass
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(EVENTS_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{stamp} [main] {msg}\n")
+    except OSError:
+        pass
+
+
+def _touch(path):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(str(int(time.time())))
+    except OSError:
+        pass
+
+
+def _age(path):
+    try:
+        return time.time() - os.path.getmtime(path)
+    except OSError:
+        return 1e9
+
+
+def _read_pid(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def shell_launch(exe, args="", cwd=None):
+    """用 ShellExecuteW 脱离当前进程组启动，父进程退出后子进程不会被一起带走。"""
+    try:
+        sw = ctypes.WinDLL("shell32")
+        sw.ShellExecuteW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                     ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
+        sw.ShellExecuteW.restype = ctypes.c_void_p
+        ret = sw.ShellExecuteW(None, "open", exe, args, cwd or BASE, 0)
+        return int(ret or 0) > 32
+    except Exception as e:
+        event(f"启动失败 {exe}：{e!r}")
+        return False
+
+
+STANDBY_MUTEX = "Local\\AutoPlace_Standby"
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    k32.WaitForSingleObject.restype = ctypes.c_uint
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    h = k32.OpenProcess(0x00100000, 0, int(pid))    # SYNCHRONIZE
+    if not h:
+        return False
+    try:
+        return k32.WaitForSingleObject(ctypes.c_void_p(h), 0) == 0x102
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(h))
+
+
+def spawn_standby():
+    """拉起值守进程：它只盯着活跃进程，等它没了就原位接管，不需要再开新进程。"""
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.exists(pyw):
+        pyw = sys.executable
+    script = os.path.join(BASE, "autoplace.py")
+    ok = shell_launch(pyw, f'"{script}" --standby')
+    event("值守拉起 " + ("成功" if ok else "失败"))
+    return ok
+
+
+# ---------------------------------------------------------------- 配置
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    cfg["rules"] = {}
+    cfg["ignore_exe"] = list(DEFAULT_IGNORE)
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        for k, v in data.items():
+            if k == "rules" and isinstance(v, dict):
+                cfg["rules"] = v
+            elif k == "ignore_exe" and isinstance(v, list):
+                cfg["ignore_exe"] = v
+            elif k in DEFAULT_CONFIG:
+                cfg[k] = v
+    except FileNotFoundError:
+        # 首次运行：默认不接管任何窗口。否则一装完就把所有程序往副屏拽，
+        # 用户会以为中了流氓软件。让他自己在设置页选默认行为。
+        cfg["default_target"] = "none"
+        cfg["default_maximize"] = False
+        cfg["autostart"] = False      # 不偷偷塞开机自启，要就自己勾
+        save_config(cfg)
+    except Exception as e:
+        log(f"配置读取失败，用默认值：{e!r}")
+    return cfg
+
+
+def save_config(cfg):
+    tmp = CONFIG_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_FILE)
+        return True
+    except Exception as e:
+        log(f"配置写入失败：{e!r}")
+        return False
+
+
+# ---------------------------------------------------------------- 单实例
+
+_mutex_handle = None
+
+
+def acquire_single_instance():
+    global _mutex_handle
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    h = k32.CreateMutexW(None, False, MUTEX_NAME)
+    if not h:
+        return False
+    if ctypes.get_last_error() == 183:   # ERROR_ALREADY_EXISTS
+        return False
+    _mutex_handle = h
+    return True
+
+
+# ---------------------------------------------------------------- 自启
+
+def _run_command():
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.exists(pyw):
+        pyw = sys.executable
+    return f'"{pyw}" "{os.path.join(BASE, "autoplace.py")}"'
+
+
+def set_autostart(enable):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            if enable:
+                winreg.SetValueEx(k, APP_KEY, 0, winreg.REG_SZ, _run_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, APP_KEY)
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception as e:
+        log(f"自启设置失败：{e!r}")
+        return False
+
+
+def autostart_installed():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, APP_KEY)
+        return True
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------- 浏览器
+
+def _user_install(rel):
+    """用户级安装（不需要管理员权限的那种）落在 %LOCALAPPDATA%。"""
+    base = os.environ.get("LOCALAPPDATA") or ""
+    return os.path.join(base, rel) if base else ""
+
+
+BROWSER_CANDIDATES = [
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    _user_install(r"Microsoft\Edge\Application\msedge.exe"),
+    _user_install(r"Google\Chrome\Application\chrome.exe"),
+]
+
+# App Paths 记录的是真实安装位置，兜住绿色版、装到其它盘、改过安装路径的情况
+BROWSER_APP_PATHS = [
+    r"Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe",
+    r"Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+]
+
+
+def _browser_from_registry():
+    for key in BROWSER_APP_PATHS:
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(root, key) as k:
+                    path, _ = winreg.QueryValueEx(k, "")
+            except OSError:
+                continue
+            path = (path or "").strip().strip('"').strip()
+            if path and os.path.exists(path):
+                return path
+    return ""
+
+
+def find_browser():
+    for p in BROWSER_CANDIDATES:
+        if p and os.path.exists(p):
+            return p
+    return _browser_from_registry()
+
+
+# ---------------------------------------------------------------- 引擎
+
+class Engine:
+    """窗口定位引擎。
+
+    hook 回调只往队列塞 hwnd，实际工作在独立线程做——避免阻塞消息循环，
+    也避免在 hook 里再触发窗口事件造成重入。
+    """
+
+    def __init__(self):
+        self.cfg = load_config()
+        self.q = queue.Queue()
+        self.delayed = []            # [(due_ts, hwnd, attempt)]
+        self.recent = {}             # hwnd -> ts，去抖
+        self.ignore_hwnds = set()    # 设置窗口等，不参与定位
+        self.seen = set()            # (hwnd, pid) 已处理过的窗口，巡检不再碰
+        self.sweep_done = False      # 开机补扫是否已执行
+        self.last_sweep = 0.0
+        self._boot_at = 0.0          # 首次补扫的到期时刻，0 表示还没开始计时
+        self._last_moved = False     # 上一次 _apply 是否真的移动了窗口
+        self._last_settled = False   # 上一次 _apply 时窗口是否已在目标位置
+        self.running = True
+        self.monitors = []
+        self.monitors_ts = 0
+        self._last_result = ""
+
+    # ---------------- 显示器缓存（1 秒）
+
+    def get_monitors(self, force=False):
+        now = time.time()
+        if force or not self.monitors or now - self.monitors_ts > 1.0:
+            self.monitors = winapi.list_monitors()
+            self.monitors_ts = now
+        return self.monitors
+
+    def pick_monitor(self, target):
+        mons = self.get_monitors()
+        if not mons:
+            return None
+        if target == "primary":
+            for m in mons:
+                if m["primary"]:
+                    return m
+            return mons[0]
+        # secondary：优先非主屏中最靠左的那块
+        non_primary = [m for m in mons if not m["primary"]]
+        if non_primary:
+            return non_primary[0]
+        return None
+
+    # ---------------- 补扫与巡检
+
+    def sweep(self, initial=False):
+        """枚举现存顶层窗口，按规则补位。
+
+        initial=True：开机补扫，无差别处理钩子生效前就已存在的窗口。
+        否则只处理从没见过的 (hwnd, pid)，避免把用户手动拖走的窗口又拉回来。
+        """
+        moved = 0
+        alive = set()
+        try:
+            wins = winapi.list_windows(exclude_pids=(os.getpid(),))
+        except Exception as e:
+            log(f"枚举窗口失败：{e!r}")
+            return 0
+
+        for w in wins:
+            hwnd = int(w.get("hwnd") or 0)
+            if not hwnd:
+                continue
+            key = (hwnd, int(w.get("pid") or 0))
+            alive.add(key)
+            if not initial and key in self.seen:
+                continue
+            self._apply(hwnd, 0)
+            if self._last_moved:
+                moved += 1
+            # 只有真移动过、或确认已在目标位置的窗口才算「见过」。
+            # 被过滤掉的（无标题、无目标屏）留到下一轮和 NAMECHANGE 再试，不能被永久跳过。
+            if self._last_moved or self._last_settled:
+                self.seen.add(key)
+
+        # 只保留仍存在的窗口：既防集合无限增长，也避免 hwnd 复用导致漏管
+        self.seen &= alive
+        if moved:
+            event(f"{'开机补扫' if initial else '巡检'}移动 {moved} 个窗口")
+        return moved
+
+    # ---------------- 事件入口
+
+    @staticmethod
+    def _pid_of(hwnd):
+        try:
+            pid = ctypes.c_ulong()
+            winapi.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            return pid.value
+        except Exception:
+            return 0
+
+    def on_show(self, hwnd, event=0):
+        if not self.running:
+            return
+        hwnd = int(hwnd)
+
+        # 标题变化只对「还没处理过」的窗口有意义。已处理过的窗口（含用户
+        # 手动拖到主屏的）不去碰，否则存个盘、切个标签就被拽回副屏。
+        if event == winapi.EVENT_OBJECT_NAMECHANGE:
+            if (hwnd, self._pid_of(hwnd)) in self.seen:
+                return
+
+        self.q.put((hwnd, 0, 0.0))
+
+    def start_worker(self):
+        threading.Thread(target=self._worker, name="autoplace-engine",
+                         daemon=True).start()
+
+    def _worker(self):
+        while self.running:
+            try:
+                hwnd, attempt, delay = self.q.get(timeout=0.1)
+            except queue.Empty:
+                hwnd = None
+
+            now = time.time()
+            if hwnd is not None:
+                if delay > 0:
+                    self.delayed.append((now + delay, hwnd, attempt))
+                else:
+                    self._apply(hwnd, attempt)
+
+            if self.delayed:
+                self.delayed.sort(key=lambda x: x[0])
+                remain = []
+                for due, h, a in self.delayed:
+                    if due <= time.time():
+                        self._apply(h, a)
+                    else:
+                        remain.append((due, h, a))
+                self.delayed = remain
+
+            # 开机补扫 / 周期巡检：兜住钩子生效前已存在的窗口，以及钩子漏掉的事件
+            if not self.sweep_done:
+                if self._boot_at == 0.0:
+                    self._boot_at = time.time() + BOOT_SWEEP_DELAY
+                elif time.time() >= self._boot_at:
+                    self.sweep_done = True
+                    self.last_sweep = time.time()
+                    self.sweep(initial=True)
+            elif time.time() - self.last_sweep >= SWEEP_SEC:
+                self.last_sweep = time.time()
+                self.sweep()
+
+            # 清理过老的去抖记录
+            if len(self.recent) > 500:
+                cutoff = time.time() - 10
+                self.recent = {k: v for k, v in self.recent.items() if v > cutoff}
+
+    # ---------------- 核心判定
+
+    def _apply(self, hwnd, attempt):
+        self._last_moved = False
+        self._last_settled = False
+        try:
+            if not self.cfg.get("enabled", True):
+                return
+            if hwnd in self.ignore_hwnds:
+                return
+            if not winapi.window_alive(hwnd):
+                return
+
+            user32 = winapi.user32
+            if not user32.IsWindowVisible(hwnd):
+                return
+            if user32.GetWindow(hwnd, winapi.GW_OWNER):
+                return
+            if user32.GetWindowTextLengthW(hwnd) <= 0:
+                return
+            ex = user32.GetWindowLongW(hwnd, winapi.GWL_EXSTYLE)
+            if ex & winapi.WS_EX_TOOLWINDOW and not (ex & winapi.WS_EX_APPWINDOW):
+                return
+
+            pid = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            path = winapi.process_path(pid.value)
+            exe = (path.rsplit("\\", 1)[-1] or "").lower()
+            if not exe:
+                return
+            if exe in {e.lower() for e in self.cfg.get("ignore_exe", [])}:
+                return
+
+            rule = (self.cfg.get("rules") or {}).get(exe) or {}
+            rule = {k.lower(): v for k, v in rule.items()}
+            target = rule.get("target") or self.cfg.get("default_target", "none")
+            if target in (None, "", "none"):
+                return
+
+            # 去抖只为压住事件风暴（拖窗口、切标签会连发事件），
+            # 200ms 人眼无感，不会挡「关掉后在 2 秒内重开」这种场景。
+            now = time.time()
+            if attempt == 0:
+                last = self.recent.get(hwnd, 0)
+                if now - last < 0.2:
+                    return
+                self.recent[hwnd] = now
+
+            mon = self.pick_monitor(target)
+            if not mon:
+                # 开机早期副屏可能还没被枚举到，别急着丢：1.5 秒后再试，最多 3 次。
+                # 用负 attempt 标记，与 0/1/2 的纠偏链路互不干扰。
+                if target == "secondary" and attempt >= -2 \
+                        and len(self.get_monitors(force=True)) < 2:
+                    self.q.put((hwnd, attempt - 1, 1.5))
+                return
+
+            maximize = rule.get("maximize")
+            if maximize is None:
+                maximize = self.cfg.get("default_maximize", True)
+
+            cur = winapi.window_monitor_index(hwnd, self.get_monitors())
+            already = (cur == mon["index"] and
+                       (not maximize or user32.IsZoomed(hwnd)))
+
+            if not already:
+                winapi.move_to_workarea(hwnd, mon["work"], maximize)
+                self._last_moved = True
+            else:
+                self._last_settled = True
+
+            # 首次定位后补两次纠偏，应付"软件自己抢回位置"
+            if attempt == 0:
+                for i, ms in enumerate(self.cfg.get("recheck_ms", [300, 900]), start=1):
+                    self.q.put((hwnd, i, ms / 1000.0))
+        except Exception as e:
+            log(f"定位失败：{e!r}")
+
+    # ---------------- 状态与配置（给界面用）
+
+    def state(self):
+        ignore = {e.lower() for e in self.cfg.get("ignore_exe", [])}
+        apps = [a for a in scanner.scan_all() if a["exe"].lower() not in ignore]
+        return {
+            "monitors": scanner.monitor_summary(),
+            "apps": apps,
+            "config": self.cfg,
+            "running": True,
+        }
+
+    def apply(self, data):
+        if not isinstance(data, dict):
+            return False
+        cfg = self.cfg
+        if "enabled" in data:
+            cfg["enabled"] = bool(data["enabled"])
+        if "default_target" in data and data["default_target"] in (
+                "primary", "secondary", "none"):
+            cfg["default_target"] = data["default_target"]
+        if "default_maximize" in data:
+            cfg["default_maximize"] = bool(data["default_maximize"])
+        if isinstance(data.get("rules"), dict):
+            cfg["rules"] = data["rules"]
+            log(f"规则已更新：{len(cfg['rules'])} 项")
+        return save_config(cfg)
+
+
+# ---------------------------------------------------------------- 程序主体
+
+class App:
+    def __init__(self):
+        self.engine = Engine()
+        self.server = webui.SettingsServer(
+            get_state=self.engine.state,
+            apply_config=self.engine.apply,
+            rescan=lambda: scanner.scan_all(),
+        )
+        self.tray = winapi.Tray("AutoPlace 运行中", self.on_command)
+        self.hook = winapi.ShowHook(self.engine.on_show)
+        self._settings_hwnds = set()
+        self._hb_stop = threading.Event()
+
+    # ---------------- 保活（主进程 + 看护互监）
+
+    def start_keepalive(self):
+        _touch(ALIVE_MAIN)
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(MAIN_PID, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+            if os.path.exists(DISABLED_FLAG):
+                os.remove(DISABLED_FLAG)   # 用户手动启动 = 想让它跑
+        except OSError:
+            pass
+        event("主进程启动 pid=%d" % os.getpid())
+        threading.Thread(target=self._heartbeat, name="autoplace-heartbeat",
+                         daemon=True).start()
+        spawn_standby()
+        threading.Thread(target=self._guard_standby, name="autoplace-guard",
+                         daemon=True).start()
+
+    def _heartbeat(self):
+        while not self._hb_stop.is_set():
+            _touch(ALIVE_MAIN)
+            self._hb_stop.wait(HEARTBEAT_SEC)
+
+    def _guard_standby(self):
+        """值守进程要是没了或卡死，活跃进程这边补一个。"""
+        failed = 0
+        while not self._hb_stop.is_set():
+            self._hb_stop.wait(GUARD_SEC)
+            if self._hb_stop.is_set():
+                return
+            if _age(ALIVE_DOG) < HEARTBEAT_SEC * 6:
+                failed = 0
+                continue
+            old = _read_pid(DOG_PID)
+            if old and old != os.getpid():
+                subprocess.run(["taskkill", "/F", "/PID", str(old)],
+                               capture_output=True, creationflags=NO_WINDOW)
+            spawn_standby()
+            # 有些环境禁止再往下创建子进程，这里只报一次，不刷日志
+            time.sleep(4)
+            new = _read_pid(DOG_PID)
+            if new == old or not pid_alive(new):
+                failed += 1
+                if failed == 1:
+                    event("值守补不上（当前环境禁止创建子进程），仅剩单进程运行")
+            else:
+                failed = 0
+
+    def stop_keepalive(self, disabled):
+        self._hb_stop.set()
+        if disabled:
+            _touch(DISABLED_FLAG)
+            event("用户主动退出，值守不再拉起")
+        old = _read_pid(DOG_PID)
+        if old and old != os.getpid():
+            subprocess.run(["taskkill", "/F", "/PID", str(old)],
+                           capture_output=True, creationflags=NO_WINDOW)
+
+    # ---------------- 托盘命令
+
+    def on_command(self, cmd):
+        if cmd == "menu":
+            return [
+                ("AutoPlace " + ("已启用" if self.engine.cfg.get("enabled") else "已暂停"), None),
+                ("-", None),
+                (MENU_SETTINGS, None),
+                (MENU_RESET, None),
+                ("-", None),
+                (MENU_TOGGLE, bool(self.engine.cfg.get("enabled"))),
+                (MENU_AUTOSTART, autostart_installed()),
+                ("-", None),
+                (MENU_QUIT, None),
+            ]
+        if cmd == "show":
+            self.open_settings()
+        elif isinstance(cmd, tuple) and cmd[0] == "pick":
+            self.dispatch(cmd[1])
+        return None
+
+    def dispatch(self, label):
+        if label == MENU_SETTINGS:
+            self.open_settings()
+        elif label == MENU_RESET:
+            self.engine.cfg = load_config()
+            self.refresh_tip()
+            log("配置已重新载入")
+        elif label == MENU_TOGGLE:
+            self.engine.cfg["enabled"] = not self.engine.cfg.get("enabled", True)
+            save_config(self.engine.cfg)
+            self.refresh_tip()
+        elif label == MENU_AUTOSTART:
+            set_autostart(not autostart_installed())
+            self.refresh_tip()
+        elif label == MENU_QUIT:
+            self.shutdown()
+        elif label.startswith("AutoPlace "):
+            self.open_settings()
+
+    def refresh_tip(self):
+        on = self.engine.cfg.get("enabled")
+        self.tray.set_tip("AutoPlace " + ("运行中" if on else "已暂停"))
+
+    # ---------------- 打开设置界面
+
+    def open_settings(self):
+        try:
+            self.server.start()
+        except Exception as e:
+            log(f"设置服务启动失败：{e!r}")
+            return
+
+        url = self.server.url
+        browser = find_browser()
+        if not browser:
+            log("未找到 Edge/Chrome，请手动打开 " + url)
+            return
+
+        mons = self.engine.get_monitors(force=True)
+        mon = self.engine.pick_monitor("secondary") or (mons[0] if mons else None)
+        l, t, r, b = mon["work"] if mon else (0, 0, 1200, 800)
+        w, h = r - l, b - t
+
+        before = {w["hwnd"] for w in winapi.list_windows()
+                  if w["exe"].lower() == os.path.basename(browser).lower()}
+        profile_dir = os.path.join(DATA_DIR, "browser")   # 放 LOCALAPPDATA，别脏化项目目录
+        try:
+            os.makedirs(profile_dir, exist_ok=True)
+            subprocess.Popen([
+                browser,
+                f"--app={url}",
+                f"--user-data-dir={profile_dir}",   # 独立 profile，避免被用户窗口位置记忆覆盖
+                f"--window-position={l},{t}",
+                f"--window-size={w},{h}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-sync",
+                "--disable-features=Translate,msSyncPromo,SigninPromo",
+                "--disable-background-networking",
+            ], cwd=BASE)
+        except Exception as e:
+            log(f"打开浏览器失败：{e!r}")
+            return
+
+        # 现有浏览器进程开着、或 profile 首次初始化时，命令行位置参数可能失效，
+        # 这里兜底定位 + 豁免。首次初始化 profile 可能十多秒才出窗口，给足 20 秒。
+        def place():
+            for _ in range(200):
+                time.sleep(0.1)
+                now = winapi.list_windows()
+                news = [x for x in now
+                        if x["exe"].lower() == os.path.basename(browser).lower()
+                        and x["hwnd"] not in before
+                        and x["hwnd"] not in self._settings_hwnds]
+                if news:
+                    for x in news:
+                        self._settings_hwnds.add(x["hwnd"])
+                        self.engine.ignore_hwnds.add(x["hwnd"])
+                        winapi.move_to_workarea(x["hwnd"], mon["work"], False)
+                    return
+        threading.Thread(target=place, daemon=True).start()
+
+    # ---------------- 生命周期
+
+    def start(self):
+        self.engine.start_worker()
+        if not self.hook.install():
+            log("窗口事件钩子安装失败，自动定位可能不生效")
+        if self.engine.cfg.get("autostart", True):
+            set_autostart(True)          # 幂等刷新，保证自启命令跟当前启动方式一致
+        if "--debug" not in sys.argv and "--no-watchdog" not in sys.argv:
+            self.start_keepalive()
+        self.refresh_tip()
+        log("AutoPlace 已启动")
+        self.tray.run()
+
+    def shutdown(self):
+        self.stop_keepalive(disabled=True)
+        self.engine.running = False
+        try:
+            self.hook.uninstall()
+        except Exception:
+            pass
+        try:
+            self.server.stop()
+        except Exception:
+            pass
+        self.tray.quit()
+
+    def quit_silently(self):
+        # 注意：这里不写 disabled.flag —— 崩溃或异常退出时看护应当把它拉回来
+        self._hb_stop.set()
+        self.engine.running = False
+        try:
+            self.hook.uninstall()
+        except Exception:
+            pass
+        try:
+            self.server.stop()
+        except Exception:
+            pass
+        self.tray.stop()
+
+
+def _install_crash_hook():
+    """pythonw 下没有控制台，崩溃信息只能落到事件日志里。"""
+    def hook(t, v, tb):
+        import traceback
+        try:
+            text = "".join(traceback.format_exception(t, v, tb))
+            event("崩溃：" + text.strip().splitlines()[-1])
+        except Exception:
+            pass
+        old = sys.__excepthook__
+        if old is not None:
+            old(t, v, tb)
+    sys.excepthook = hook
+
+
+_standby_mutex = None
+
+
+def acquire_standby():
+    global _standby_mutex
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    h = k32.CreateMutexW(None, False, STANDBY_MUTEX)
+    if not h or ctypes.get_last_error() == 183:
+        return False
+    _standby_mutex = h
+    return True
+
+
+def run_standby():
+    """值守：只盯活跃进程，发现它没了就原位接管 —— 自己变成活跃进程。
+
+    不靠"再开一个进程"，所以在禁止创建子进程的环境里也能复活。
+    """
+    if not acquire_standby():
+        return 0
+    event("值守进程启动 pid=%d" % os.getpid())
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(DOG_PID, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+    _touch(ALIVE_DOG)
+
+    while True:
+        if os.path.exists(DISABLED_FLAG):
+            event("值守看到退出标志，结束")
+            return 0
+        _touch(ALIVE_DOG)
+
+        pid = _read_pid(MAIN_PID)
+        alive = pid_alive(pid)
+        hb = _age(ALIVE_MAIN)
+        if not alive or hb > HEARTBEAT_SEC * 9:
+            event(f"活跃进程 {pid} 失联（存活={alive}，心跳={int(hb)}s），准备接管")
+            if acquire_single_instance():
+                event("接管成功，本进程转为活跃")
+                _touch(ALIVE_MAIN)
+                try:
+                    with open(MAIN_PID, "w", encoding="utf-8") as f:
+                        f.write(str(os.getpid()))
+                    os.remove(DOG_PID)      # 已不是值守，清掉旧标记
+                except OSError:
+                    pass
+                run_active(revived=True, have_lock=True)
+                return 0
+            event("接管失败：活跃锁已被别的实例拿走")
+        time.sleep(GUARD_SEC)
+
+
+def run_active(revived=False, have_lock=False):
+    if not have_lock and not acquire_single_instance():
+        print("AutoPlace 已在运行，本进程转值守")
+        return run_standby()
+
+    if not revived:
+        try:
+            if os.path.exists(DISABLED_FLAG):
+                os.remove(DISABLED_FLAG)
+        except OSError:
+            pass
+
+    app = App()
+    if "--debug" in sys.argv:
+        log("调试模式：规则与显示器信息如下")
+        for m in app.engine.get_monitors(force=True):
+            log(f"  显示器 {m['index']} {m['device']} 工作区 {m['work']}")
+        app.engine.cfg.get("rules")
+
+    try:
+        app.start()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app.quit_silently()
+
+
+def main():
+    if "--install" in sys.argv:
+        print("开机自启：", "已写入" if set_autostart(True) else "失败")
+        return
+    if "--uninstall" in sys.argv:
+        print("开机自启：", "已移除" if set_autostart(False) else "失败")
+        return
+
+    winapi.enable_dpi_awareness()
+    _install_crash_hook()
+
+    if "--standby" in sys.argv:
+        return run_standby()
+    return run_active(revived="--revived" in sys.argv)
+
+
+if __name__ == "__main__":
+    main()

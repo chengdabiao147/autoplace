@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 运行时生成
+config.json
+config.json.tmp
+.browser/
+
+# 日志与临时截图
+*.log
+ui_*.png
+desktop_*.png
+
+# 只保留文档用的那张
+!docs/screenshot.png

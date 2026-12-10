@@ -1,0 +1,130 @@
+"""本地设置界面：零依赖 http.server + 单页 HTML。
+
+只监听 127.0.0.1，端口随机。打开设置时启动，窗口关掉后不会自动停（下次复用同一端口）。
+"""
+
+import json
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+UI_FILE = os.path.join(BASE, "ui.html")
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "AutoPlace/1.0"
+
+    # 由外部注入的回调
+    get_state = None
+    apply_config = None
+    rescan = None
+
+    def log_message(self, fmt, *args):
+        pass  # 不往控制台刷日志
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False))
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/index.html"):
+            try:
+                with open(UI_FILE, "rb") as f:
+                    html = f.read()
+                self._send(200, html, "text/html; charset=utf-8")
+            except OSError:
+                self._send(500, "ui.html 缺失", "text/plain; charset=utf-8")
+            return
+        if path == "/api/state":
+            try:
+                self._json(self.get_state())
+            except Exception as e:
+                self._json({"error": str(e)}, 500)
+            return
+        if path == "/favicon.ico":
+            self._send(204, b"")
+            return
+        self._send(404, "not found", "text/plain")
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        if path == "/api/config":
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                ok = self.apply_config(data)
+                self._json({"ok": bool(ok)})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/rescan":
+            try:
+                self._json({"ok": True, "apps": self.rescan()})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e), "apps": []})
+            return
+        self._send(404, "not found", "text/plain")
+
+
+class SettingsServer:
+    """起一个本地 HTTP 服务供设置页使用。
+
+    get_state()  -> dict(monitors, apps, config)
+    apply_config(data) -> bool
+    rescan()     -> list(apps)
+    """
+
+    def __init__(self, get_state, apply_config, rescan):
+        self._get_state = get_state
+        self._apply = apply_config
+        self._rescan = rescan
+        self.httpd = None
+        self.port = 0
+        self._thread = None
+
+    def start(self):
+        """启动服务，返回端口；已在运行则直接复用。"""
+        if self.httpd:
+            return self.port
+
+        handler = type("Handler", (_Handler,), {
+            "get_state": staticmethod(lambda: self._get_state()),
+            "apply_config": staticmethod(lambda d: self._apply(d)),
+            "rescan": staticmethod(lambda: self._rescan()),
+        })
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self._thread = threading.Thread(target=self.httpd.serve_forever,
+                                        name="autoplace-http", daemon=True)
+        self._thread.start()
+        return self.port
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}/"
+
+    def stop(self):
+        if self.httpd:
+            try:
+                self.httpd.shutdown()
+                self.httpd.server_close()
+            except Exception:
+                pass
+            self.httpd = None
+            self.port = 0
