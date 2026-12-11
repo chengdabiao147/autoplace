@@ -1,9 +1,10 @@
 """应用扫描：把本机能找到的软件列出来，供用户配置主屏/副屏。
 
-三个来源（全部零依赖）：
+四个来源（全部零依赖）：
 1. 正在运行的窗口 —— 最准，能拿到真实 exe 路径
 2. 开始菜单 .lnk —— COM IShellLink 解析；失败再用手写二进制解析兜底
 3. 注册表 Uninstall —— 只保留像"能开窗口的应用"的项，安装包/运行库全部过滤
+4. shell:AppsFolder —— Windows「所有应用」列表，覆盖最广（Win32 + 商店应用）
 
 绿色免安装软件（既没快捷方式、当前也没运行）扫不到，这是 Windows 本身的限制。
 """
@@ -18,11 +19,21 @@ from pathlib import Path
 import winapi
 
 ole32 = ctypes.WinDLL("ole32")
+shlwapi = ctypes.WinDLL("shlwapi")
 ole32.CoInitializeEx.argtypes = [c_void_p, ctypes.c_ulong]
 ole32.CoCreateInstance.argtypes = [POINTER(winapi.GUID), c_void_p, ctypes.c_ulong,
                                    POINTER(winapi.GUID), POINTER(c_void_p)]
 ole32.CoCreateInstance.restype = ctypes.c_long
 ole32.CoUninitialize.argtypes = []
+shell32 = ctypes.WinDLL("shell32")
+shell32.SHParseDisplayName.argtypes = [ctypes.c_wchar_p, c_void_p, POINTER(c_void_p),
+                                       ctypes.c_ulong, POINTER(ctypes.c_ulong)]
+shell32.SHParseDisplayName.restype = ctypes.c_long
+shell32.SHGetDesktopFolder.argtypes = [POINTER(c_void_p)]
+shell32.SHGetDesktopFolder.restype = ctypes.c_long
+shlwapi.StrRetToBufW.argtypes = [c_void_p, c_void_p, ctypes.c_wchar_p, ctypes.c_uint]
+shlwapi.StrRetToBufW.restype = ctypes.c_long
+ole32.CoTaskMemFree.argtypes = [c_void_p]
 
 CLSCTX_INPROC_SERVER = 0x1
 COINIT_APARTMENTTHREADED = 0x2
@@ -46,6 +57,32 @@ IID_IShellLinkW = _guid(0x000214F9, 0x0000, 0x0000,
                         (0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46))
 IID_IPersistFile = _guid(0x0000010b, 0x0000, 0x0000,
                          (0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46))
+IID_IShellFolder = _guid(0x000214E6, 0x0000, 0x0000,
+                         (0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46))
+
+SHCONTF_FOLDERS = 0x20
+SHCONTF_NONFOLDERS = 0x40
+SHGDN_NORMAL = 0x0000
+SHGDN_FORPARSING = 0x8000
+# IShellFolder vtable 下标（含 IUnknown 三个）
+ISF_BINDTOOBJECT = 5
+ISF_ENUMOBJECTS = 4
+ISF_GETDISPLAYNAMEOF = 11
+# IEnumIDList vtable 下标
+IENUM_NEXT = 3
+
+
+class _StrretUnion(ctypes.Union):
+    _fields_ = [
+        ("pOleStr", POINTER(ctypes.c_wchar)),
+        ("uOffset", ctypes.c_uint),
+        ("cStr", ctypes.c_char * 260),
+    ]
+
+
+class STRRET(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("uType", ctypes.c_uint), ("u", _StrretUnion)]
 
 
 def _vt(p, index, restype, *argtypes):
@@ -325,8 +362,92 @@ def from_uninstall_registry():
     return out
 
 
-# ---------------------------------------------------------------- 合并
+# ---------------------------------------------------------------- AppsFolder
 
+def _display_name(getname, psf, item, flags):
+    sr = STRRET()
+    if getname(psf, item, flags, byref(sr)) != 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(512)
+    if shlwapi.StrRetToBufW(byref(sr), item, buf, 512) != 0:
+        return ""
+    return buf.value
+
+
+def from_apps_folder():
+    """枚举 shell:AppsFolder —— Windows「所有应用」列表，覆盖 Win32 + 商店应用。
+
+    每一项的 parsing name：Win32 应用是 exe 完整路径；UWP/打包应用是不含包族名
+    的 AppID（如 ai.elementlabs.lmstudio），拿不到真实 exe 路径，这里跳过 ——
+    UWP 窗口的匹配由 autoplace 在运行时按 AUMID 处理。
+
+    vtable 下标是这套接口最容易踩的坑：IShellFolder 的方法是
+    BindToObject=5、EnumObjects=4、GetDisplayNameOf=11（不是 6/9）。
+    """
+    out = []
+    pidl = c_void_p()
+    if shell32.SHParseDisplayName("shell:AppsFolder", None, byref(pidl), 0, None) != 0 \
+            or not pidl:
+        return out
+
+    desktop = c_void_p()
+    psf = c_void_p()
+    penum = c_void_p()
+    try:
+        if shell32.SHGetDesktopFolder(byref(desktop)) != 0 or not desktop:
+            return out
+        bind = _vt(desktop, ISF_BINDTOOBJECT, ctypes.c_long, c_void_p, c_void_p,
+                   POINTER(winapi.GUID), POINTER(c_void_p))
+        if bind(desktop, pidl, None, byref(IID_IShellFolder), byref(psf)) != 0 or not psf:
+            return out
+        enum = _vt(psf, ISF_ENUMOBJECTS, ctypes.c_long, c_void_p, ctypes.c_uint,
+                   POINTER(c_void_p))
+        if enum(psf, None, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS, byref(penum)) != 0 \
+                or not penum:
+            return out
+
+        nextp = _vt(penum, IENUM_NEXT, ctypes.c_long, ctypes.c_ulong,
+                    POINTER(c_void_p), POINTER(ctypes.c_ulong))
+        getname = _vt(psf, ISF_GETDISPLAYNAMEOF, ctypes.c_long, c_void_p, ctypes.c_uint,
+                      POINTER(STRRET))
+        while True:
+            item = c_void_p()
+            got = ctypes.c_ulong(0)
+            if nextp(penum, 1, byref(item), byref(got)) != 0 or not got.value or not item:
+                break
+            try:
+                parsing = _display_name(getname, psf, item, SHGDN_FORPARSING)
+                display = _display_name(getname, psf, item, SHGDN_NORMAL)
+            except Exception:
+                parsing, display = "", ""
+            finally:
+                ole32.CoTaskMemFree(item)
+
+            if not parsing or not parsing.lower().endswith(".exe"):
+                continue
+            if _should_skip(display) or _should_skip_path(parsing):
+                continue
+            out.append({
+                "exe": os.path.basename(parsing).lower(),
+                "name": (display or os.path.basename(parsing)).strip(),
+                "path": parsing,
+                "running": False,
+                "source": "apps",
+            })
+    except Exception:
+        return out
+    finally:
+        for p in (penum, psf, desktop):
+            if p:
+                try:
+                    _vt(p, 2, ctypes.c_ulong)(p)     # Release
+                except Exception:
+                    pass
+        ole32.CoTaskMemFree(pidl)
+    return out
+
+
+# ---------------------------------------------------------------- 合并
 def _pretty_from_exe(exe_name):
     stem = exe_name.rsplit(".", 1)[0]
     return stem.replace("_", " ").replace("-", " ").strip().title()
@@ -354,12 +475,12 @@ def _should_skip_path(path):
 
 
 def scan_all():
-    """合并三个来源，按 exe 去重。
+    """合并四个来源，按 exe 去重。
 
-    去重优先级：running > startmenu > registry（名字取更完整的那个）。
+    去重优先级：running > startmenu > registry > apps（名字取更完整的那个）。
     返回按「运行中优先、名称排序」的列表。
     """
-    priority = {"running": 0, "startmenu": 1, "registry": 2}
+    priority = {"running": 0, "startmenu": 1, "registry": 2, "apps": 3}
     merged = {}
 
     try:
@@ -368,7 +489,9 @@ def scan_all():
         pass
 
     try:
-        for item in (from_running_windows() + from_start_menu() + from_uninstall_registry()):
+        sources = (from_running_windows() + from_start_menu()
+                   + from_uninstall_registry() + from_apps_folder())
+        for item in sources:
             key = item["exe"]
             old = merged.get(key)
             if old is None:

@@ -102,7 +102,13 @@
     margin-left: 6px; vertical-align: 1px;
   }
   .tbl-scroll { max-height: 52vh; overflow: auto; }
-  td.sel { width: 150px; }
+  td.sel { width: 130px; }
+  td.ti { width: 170px; }
+  td.ti input {
+    width: 100%; box-sizing: border-box; padding: 5px 8px;
+    border: 1px solid var(--line); border-radius: 6px;
+    background: var(--bg); color: var(--fg); font-size: 12px;
+  }
   td.max { width: 90px; text-align: center; }
   .foot {
     position: fixed; left: 0; right: 0; bottom: 0;
@@ -167,6 +173,7 @@
           <tr>
             <th>程序</th>
             <th class="sel">打开在</th>
+            <th class="ti">仅标题包含</th>
             <th class="max">最大化</th>
           </tr>
         </thead>
@@ -218,6 +225,10 @@ function rowHtml(a, i) {
         <option value="none"${target === "none" ? " selected" : ""}>不干预</option>
       </select>
     </td>
+    <td class="ti">
+      <input class="tt" data-exe="${esc(a.exe)}" value="${esc(rule.title || "")}"
+             placeholder="留空 = 该程序所有窗口">
+    </td>
     <td class="max">
       <select class="m" data-exe="${esc(a.exe)}">
         <option value="inherit"${max === null ? " selected" : ""}>跟随</option>
@@ -242,7 +253,7 @@ function renderRows() {
     : STATE.apps;
   const body = document.getElementById("rows");
   if (!list.length) {
-    body.innerHTML = `<tr><td colspan="3" class="empty">没有匹配的程序</td></tr>`;
+    body.innerHTML = `<tr><td colspan="4" class="empty">没有匹配的程序</td></tr>`;
     return;
   }
   body.innerHTML = list.map((a) => rowHtml(a, STATE.apps.indexOf(a))).join("");
@@ -267,10 +278,13 @@ function collect() {
     const t = sel.value;
     const mSel = document.querySelector(`select.m[data-exe="${cssEsc(exe)}"]`);
     const mv = mSel ? mSel.value : "inherit";
-    if (t === "default" && mv === "inherit") return;
+    const tSel = document.querySelector(`input.tt[data-exe="${cssEsc(exe)}"]`);
+    const tv = tSel ? tSel.value.trim() : "";
+    if (t === "default" && mv === "inherit" && !tv) return;
     const rule = {};
     if (t !== "default") rule.target = t;
     if (mv !== "inherit") rule.maximize = mv === "yes";
+    if (tv) rule.title = tv;
     rules[exe] = rule;
   });
   return {

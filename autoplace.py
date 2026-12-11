@@ -12,6 +12,7 @@ import ctypes
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -25,19 +26,22 @@ import scanner            # noqa: E402
 import webui              # noqa: E402
 import winapi             # noqa: E402
 
-CONFIG_FILE = os.path.join(BASE, "config.json")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_KEY = "AutoPlace"
 MUTEX_NAME = "Local\\AutoPlace_SingleInstance"
 
 MENU_SETTINGS = "设置…"
 MENU_RESET = "重新载入配置"
+MENU_LOGS = "查看日志"
 MENU_TOGGLE = "启用自动定位"
 MENU_AUTOSTART = "开机自启"
 MENU_QUIT = "退出"
 
 # 保活相关文件，统一放在 %LOCALAPPDATA%\AutoPlace，不污染项目目录
 DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or BASE, "AutoPlace")
+# 配置也放这里：装在 Program Files 时程序目录不可写，换目录/更新版本也会丢规则
+CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+LEGACY_CONFIG_FILE = os.path.join(BASE, "config.json")   # 旧版位置，仅用于迁移
 ALIVE_MAIN = os.path.join(DATA_DIR, "autoplace.alive")    # 主进程心跳
 ALIVE_DOG = os.path.join(DATA_DIR, "watchdog.alive")      # 看护心跳
 MAIN_PID = os.path.join(DATA_DIR, "main.pid")
@@ -47,8 +51,12 @@ EVENTS_LOG = os.path.join(DATA_DIR, "events.log")
 
 HEARTBEAT_SEC = 10
 GUARD_SEC = 15
-SWEEP_SEC = 60          # 巡检周期：只看没见过的窗口，兜住钩子漏掉的情况
+SWEEP_SEC = 60          # 巡检周期：复查所有非用户拖动的窗口，兜住钩子漏掉的事件
 BOOT_SWEEP_DELAY = 1.0  # 启动后等这么久再补扫，让钩子和显示器枚举就绪
+
+# UWP 应用窗口的宿主进程；真实应用靠 AUMID 区分，规则键写成 "uwp:<AUMID>"
+UWP_HOST_EXES = {"applicationframehost.exe"}
+UWP_PREFIX = "uwp:"
 
 # 这些进程的窗口不该被搬：系统壳、输入法候选框、UWP 容器
 DEFAULT_IGNORE = [
@@ -165,6 +173,22 @@ def pid_alive(pid):
         k32.CloseHandle(ctypes.c_void_p(h))
 
 
+def _kill_stale(pid):
+    """结束一个失联的 python 进程。
+
+    只认 python/pythonw，且排除自身：PID 文件可能被系统复用成别人的 pid，
+    直接 taskkill 有误杀无关进程的风险。
+    """
+    if not pid or pid == os.getpid():
+        return
+    p = (winapi.process_path(pid) or "").lower()
+    if not p.endswith(("pythonw.exe", "python.exe")):
+        event("跳过结束 pid=%d：已不是 python 进程" % pid)
+        return
+    subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                   capture_output=True, creationflags=NO_WINDOW)
+
+
 def spawn_standby():
     """拉起值守进程：它只盯着活跃进程，等它没了就原位接管，不需要再开新进程。"""
     pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
@@ -178,7 +202,23 @@ def spawn_standby():
 
 # ---------------------------------------------------------------- 配置
 
+def _migrate_config():
+    """旧版把 config.json 放在程序目录，第一次运行时搬一份到数据目录。
+
+    只复制不删除：旧文件留着不影响使用，用户自己删也安全。
+    """
+    if os.path.exists(CONFIG_FILE) or not os.path.exists(LEGACY_CONFIG_FILE):
+        return
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        shutil.copy2(LEGACY_CONFIG_FILE, CONFIG_FILE)
+        log("配置已迁移到 %s" % CONFIG_FILE)
+    except OSError as e:
+        log("配置迁移失败：%r" % (e,))
+
+
 def load_config():
+    _migrate_config()
     cfg = dict(DEFAULT_CONFIG)
     cfg["rules"] = {}
     cfg["ignore_exe"] = list(DEFAULT_IGNORE)
@@ -317,6 +357,20 @@ def find_browser():
 
 # ---------------------------------------------------------------- 引擎
 
+def _rules_for(rules, key):
+    """取某个键的规则列表。兼容两种写法：
+
+        "chrome.exe": {"target": "secondary"}                单个
+        "chrome.exe": [{"title": "工作", "target": "primary"}] 多条
+    """
+    r = rules.get(key)
+    if isinstance(r, list):
+        return [x for x in r if isinstance(x, dict)]
+    if isinstance(r, dict):
+        return [r]
+    return []
+
+
 class Engine:
     """窗口定位引擎。
 
@@ -330,7 +384,9 @@ class Engine:
         self.delayed = []            # [(due_ts, hwnd, attempt)]
         self.recent = {}             # hwnd -> ts，去抖
         self.ignore_hwnds = set()    # 设置窗口等，不参与定位
-        self.seen = set()            # (hwnd, pid) 已处理过的窗口，巡检不再碰
+        self.seen = set()            # (hwnd, pid) 处理过的窗口，仅用于巡检去重
+        self.user_moved = set()      # (hwnd, pid) 用户亲手拖过/缩放过，绝不回拉
+        self.last_rect = {}          # (hwnd, pid) -> rect，用于识别「登录后界面变大」
         self.sweep_done = False      # 开机补扫是否已执行
         self.last_sweep = 0.0
         self._boot_at = 0.0          # 首次补扫的到期时刻，0 表示还没开始计时
@@ -371,7 +427,9 @@ class Engine:
         """枚举现存顶层窗口，按规则补位。
 
         initial=True：开机补扫，无差别处理钩子生效前就已存在的窗口。
-        否则只处理从没见过的 (hwnd, pid)，避免把用户手动拖走的窗口又拉回来。
+        否则跳过用户亲手拖过的窗口，其余全部复查一遍——已经就位的会被
+        _apply 的 already 判断放过，漂移出去的则被拉回来。旧版「处理过就
+        永不再看」会把登录后自己抢回位置的窗口永久放过。
         """
         moved = 0
         alive = set()
@@ -387,18 +445,19 @@ class Engine:
                 continue
             key = (hwnd, int(w.get("pid") or 0))
             alive.add(key)
-            if not initial and key in self.seen:
+            if not initial and key in self.user_moved:
                 continue
             self._apply(hwnd, 0)
             if self._last_moved:
                 moved += 1
-            # 只有真移动过、或确认已在目标位置的窗口才算「见过」。
-            # 被过滤掉的（无标题、无目标屏）留到下一轮和 NAMECHANGE 再试，不能被永久跳过。
             if self._last_moved or self._last_settled:
                 self.seen.add(key)
 
-        # 只保留仍存在的窗口：既防集合无限增长，也避免 hwnd 复用导致漏管
+        # 只保留仍存在的窗口：既防集合无限增长，也避免 hwnd 复用导致串味
         self.seen &= alive
+        self.user_moved &= alive
+        for k in [k for k in self.last_rect if k not in alive]:
+            self.last_rect.pop(k, None)
         if moved:
             event(f"{'开机补扫' if initial else '巡检'}移动 {moved} 个窗口")
         return moved
@@ -419,13 +478,18 @@ class Engine:
             return
         hwnd = int(hwnd)
 
-        # 标题变化只对「还没处理过」的窗口有意义。已处理过的窗口（含用户
-        # 手动拖到主屏的）不去碰，否则存个盘、切个标签就被拽回副屏。
-        if event == winapi.EVENT_OBJECT_NAMECHANGE:
-            if (hwnd, self._pid_of(hwnd)) in self.seen:
-                return
+        # 用户亲手拖走/缩放的窗口一律不碰（由 MOVESIZEEND 钩子标记）。
+        # 旧版这里是「处理过就跳过」，会把「登录成功后同一窗口换内容、
+        # 软件自己抢回主屏」这种情况永久放过，所以改成只认用户意图。
+        if (hwnd, self._pid_of(hwnd)) in self.user_moved:
+            return
 
         self.q.put((hwnd, 0, 0.0))
+
+    def on_user_move(self, hwnd):
+        """用户拖动/缩放结束：标记意图，重启后也不再回拉。"""
+        hwnd = int(hwnd)
+        self.user_moved.add((hwnd, self._pid_of(hwnd)))
 
     def start_worker(self):
         threading.Thread(target=self._worker, name="autoplace-engine",
@@ -498,6 +562,9 @@ class Engine:
 
             pid = ctypes.c_ulong()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            key = (hwnd, pid.value)
+            if key in self.user_moved:
+                return
             path = winapi.process_path(pid.value)
             exe = (path.rsplit("\\", 1)[-1] or "").lower()
             if not exe:
@@ -505,7 +572,33 @@ class Engine:
             if exe in {e.lower() for e in self.cfg.get("ignore_exe", [])}:
                 return
 
-            rule = (self.cfg.get("rules") or {}).get(exe) or {}
+            # UWP/商店应用：窗口进程常是 ApplicationFrameHost.exe，按 exe 名
+            # 永远对不上。改拿进程 AUMID 作匹配键，规则里写成 "uwp:<AUMID>"。
+            aumid = ""
+            if exe in UWP_HOST_EXES:
+                aumid = winapi.app_user_model_id(pid.value)
+            rules = self.cfg.get("rules") or {}
+            if aumid:
+                candidates = _rules_for(rules, UWP_PREFIX + aumid) or _rules_for(rules, exe)
+            elif exe in UWP_HOST_EXES:
+                # 代管窗口但拿不到 AUMID：无从判断是哪个应用，别乱动
+                return
+            else:
+                candidates = _rules_for(rules, exe)
+
+            tbuf = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, tbuf, 512)
+            title = tbuf.value.lower()
+
+            # 同一 exe 可以有多条规则（config.json 里写成数组），按顺序取第一条
+            # 标题命中的；没写 title 的规则视为通配。
+            rule = {}
+            for cand in candidates:
+                want = str(cand.get("title") or "").strip().lower()
+                if want and want not in title:
+                    continue
+                rule = cand
+                break
             rule = {k.lower(): v for k, v in rule.items()}
             target = rule.get("target") or self.cfg.get("default_target", "none")
             if target in (None, "", "none"):
@@ -533,15 +626,40 @@ class Engine:
             if maximize is None:
                 maximize = self.cfg.get("default_maximize", False)
 
-            cur = winapi.window_monitor_index(hwnd, self.get_monitors())
-            already = (cur == mon["index"] and
-                       (not maximize or user32.IsZoomed(hwnd)))
+            rect = winapi.window_rect(hwnd)
+            mon_w = mon["work"][2] - mon["work"][0]
+            mon_h = mon["work"][3] - mon["work"][1]
+            # 小窗口（登录框、确认对话框）占屏不到 1/4：只挪位置，不撑满、不最大化
+            small = bool(rect and mon_w and mon_h and
+                         (rect[2] - rect[0]) * (rect[3] - rect[1]) < mon_w * mon_h * 0.25)
+            if small and not user32.IsZoomed(hwnd):
+                maximize = False
 
-            if not already:
-                winapi.move_to_workarea(hwnd, mon["work"], maximize)
+            cur = winapi.window_monitor_index(hwnd, self.get_monitors())
+            zoomed = bool(user32.IsZoomed(hwnd))
+            already = (cur == mon["index"] and (not maximize or zoomed))
+
+            # 登录框 → 主界面：同一个 hwnd 原地换了内容，尺寸突然变大。
+            # 这种窗口「看着已在副屏」，其实还是登录框的大小/位置，要重新铺一次。
+            prev = self.last_rect.get(key)
+            regrown = False
+            if already and prev and rect and not maximize:
+                pw, ph = prev[2] - prev[0], prev[3] - prev[1]
+                cw, ch = rect[2] - rect[0], rect[3] - rect[1]
+                if pw > 200 and ph > 150 and (cw > pw * 1.25 or ch > ph * 1.25):
+                    regrown = True
+
+            if not already or regrown:
+                if small:
+                    winapi.move_keep_size(hwnd, mon["work"])
+                else:
+                    winapi.move_to_workarea(hwnd, mon["work"], maximize)
                 self._last_moved = True
+                rect = winapi.window_rect(hwnd)
             else:
                 self._last_settled = True
+            if rect:
+                self.last_rect[key] = rect
 
             # 首次定位后补两次纠偏，应付"软件自己抢回位置"
             if attempt == 0:
@@ -591,8 +709,11 @@ class App:
         )
         self.tray = winapi.Tray("AutoPlace 运行中", self.on_command)
         self.hook = winapi.ShowHook(self.engine.on_show)
+        self.move_hook = winapi.UserMoveHook(self.engine.on_user_move)
         self._settings_hwnds = set()
         self._hb_stop = threading.Event()
+        if not self.tray.icon_ok:
+            event("托盘图标注册失败（err=%s），只能靠开机自启再加一次" % self.tray.icon_err)
 
     # ---------------- 保活（主进程 + 看护互监）
 
@@ -629,9 +750,7 @@ class App:
                 failed = 0
                 continue
             old = _read_pid(DOG_PID)
-            if old and old != os.getpid():
-                subprocess.run(["taskkill", "/F", "/PID", str(old)],
-                               capture_output=True, creationflags=NO_WINDOW)
+            _kill_stale(old)
             spawn_standby()
             # 有些环境禁止再往下创建子进程，这里只报一次，不刷日志
             time.sleep(4)
@@ -649,9 +768,7 @@ class App:
             _touch(DISABLED_FLAG)
             event("用户主动退出，值守不再拉起")
         old = _read_pid(DOG_PID)
-        if old and old != os.getpid():
-            subprocess.run(["taskkill", "/F", "/PID", str(old)],
-                           capture_output=True, creationflags=NO_WINDOW)
+        _kill_stale(old)
 
     # ---------------- 托盘命令
 
@@ -662,6 +779,7 @@ class App:
                 ("-", None),
                 (MENU_SETTINGS, None),
                 (MENU_RESET, None),
+                (MENU_LOGS, None),
                 ("-", None),
                 (MENU_TOGGLE, bool(self.engine.cfg.get("enabled"))),
                 (MENU_AUTOSTART, autostart_installed()),
@@ -681,6 +799,8 @@ class App:
             self.engine.cfg = load_config()
             self.refresh_tip()
             log("配置已重新载入")
+        elif label == MENU_LOGS:
+            self.open_logs()
         elif label == MENU_TOGGLE:
             self.engine.cfg["enabled"] = not self.engine.cfg.get("enabled", True)
             save_config(self.engine.cfg)
@@ -696,6 +816,37 @@ class App:
     def refresh_tip(self):
         on = self.engine.cfg.get("enabled")
         self.tray.set_tip("AutoPlace " + ("运行中" if on else "已暂停"))
+
+    # ---------------- 打开日志
+
+    def open_logs(self):
+        """用记事本打开事件日志，窗口放到副屏，不占主屏。"""
+        try:
+            if not os.path.exists(EVENTS_LOG):
+                os.makedirs(DATA_DIR, exist_ok=True)
+                with open(EVENTS_LOG, "a", encoding="utf-8"):
+                    pass
+        except OSError:
+            return
+
+        before = {w["hwnd"] for w in winapi.list_windows()
+                  if w["exe"].lower() == "notepad.exe"}
+        if not shell_launch("notepad.exe", '"%s"' % EVENTS_LOG):
+            return
+        mons = self.engine.get_monitors(force=True)
+        mon = self.engine.pick_monitor("secondary") or (mons[0] if mons else None)
+        if not mon:
+            return
+
+        def place():
+            for _ in range(80):
+                time.sleep(0.1)
+                for w in winapi.list_windows():
+                    if w["exe"].lower() == "notepad.exe" and w["hwnd"] not in before:
+                        winapi.move_keep_size(w["hwnd"], mon["work"])
+                        return
+
+        threading.Thread(target=place, daemon=True).start()
 
     # ---------------- 打开设置界面
 
@@ -762,6 +913,8 @@ class App:
         self.engine.start_worker()
         if not self.hook.install():
             log("窗口事件钩子安装失败，自动定位可能不生效")
+        if not self.move_hook.install():
+            log("用户拖动钩子安装失败，手动拖走的窗口可能被拉回")
         if self.engine.cfg.get("autostart", False):
             set_autostart(True)          # 幂等刷新，保证自启命令跟当前启动方式一致
         if "--debug" not in sys.argv and "--no-watchdog" not in sys.argv:
@@ -773,10 +926,11 @@ class App:
     def shutdown(self):
         self.stop_keepalive(disabled=True)
         self.engine.running = False
-        try:
-            self.hook.uninstall()
-        except Exception:
-            pass
+        for h in (self.hook, self.move_hook):
+            try:
+                h.uninstall()
+            except Exception:
+                pass
         try:
             self.server.stop()
         except Exception:
@@ -787,10 +941,11 @@ class App:
         # 注意：这里不写 disabled.flag —— 崩溃或异常退出时看护应当把它拉回来
         self._hb_stop.set()
         self.engine.running = False
-        try:
-            self.hook.uninstall()
-        except Exception:
-            pass
+        for h in (self.hook, self.move_hook):
+            try:
+                h.uninstall()
+            except Exception:
+                pass
         try:
             self.server.stop()
         except Exception:

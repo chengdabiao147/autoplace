@@ -10,6 +10,7 @@
 """
 
 import ctypes
+import time
 from ctypes import (WINFUNCTYPE, POINTER, Structure, Union, byref, sizeof,
                     c_void_p, c_int, c_uint, c_long, c_ulong, c_wchar, c_wchar_p)
 from ctypes import wintypes
@@ -29,6 +30,7 @@ GWL_STYLE = -16
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
 WS_CAPTION = 0x00C00000
+WS_POPUP = 0x80000000
 
 SW_HIDE = 0
 SW_SHOWNORMAL = 1
@@ -61,6 +63,8 @@ WM_RBUTTONUP = 0x0205
 NIM_ADD = 0
 NIM_MODIFY = 1
 NIM_DELETE = 2
+NIM_SETVERSION = 4
+NOTIFYICON_VERSION_4 = 4
 NIF_MESSAGE = 0x01
 NIF_ICON = 0x02
 NIF_TIP = 0x04
@@ -82,6 +86,7 @@ LR_SHARED = 0x8000
 EVENT_OBJECT_SHOW = 0x8002
 EVENT_OBJECT_NAMECHANGE = 0x800C
 EVENT_OBJECT_CREATE = 0x8000
+EVENT_SYSTEM_MOVESIZEEND = 0x000B      # 用户拖动/缩放窗口结束；程序自己 SetWindowPos 不触发
 WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
 OBJID_WINDOW = 0
@@ -296,6 +301,12 @@ kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.GetModuleHandleW.argtypes = [c_wchar_p]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+kernel32.GetApplicationUserModelId.argtypes = [wintypes.HANDLE, POINTER(wintypes.UINT),
+                                               c_wchar_p]
+kernel32.GetApplicationUserModelId.restype = ctypes.c_long
+
+user32.GetWindowRect.argtypes = [wintypes.HWND, POINTER(RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
 
 user32.SetProcessDpiAwarenessContext.argtypes = [c_void_p]
 user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
@@ -400,6 +411,34 @@ def is_elevated_process(pid):
     return True
 
 
+def app_user_model_id(pid):
+    """进程的 AUMID（如 Microsoft.WindowsCalculator_8wekyb3d8bbwe!App）。
+
+    UWP/商店应用靠这个标识，普通 Win32 进程返回空串。
+    注意 UWP 窗口常由 ApplicationFrameHost.exe 代管，那时这里拿不到，
+    需要调用方再试 SHGetPropertyStoreForWindow —— 见 window_app_id()。
+    """
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(260)
+        n = wintypes.UINT(260)
+        if kernel32.GetApplicationUserModelId(h, byref(n), buf):
+            return buf.value
+        return ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def window_rect(hwnd):
+    """窗口外框矩形 (l, t, r, b)；失败返回 None。"""
+    r = RECT()
+    if user32.GetWindowRect(hwnd, byref(r)):
+        return (r.left, r.top, r.right, r.bottom)
+    return None
+
+
 # ---------------------------------------------------------------- 窗口
 
 def list_windows(exclude_pids=()):
@@ -472,6 +511,25 @@ def move_to_workarea(hwnd, work, maximize=True):
             user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t,
                                 SWP_NOZORDER | SWP_NOACTIVATE)
         return True
+    except Exception:
+        return False
+
+
+def move_keep_size(hwnd, work):
+    """只把窗口挪到 work 区域中央，保持原尺寸不变。
+
+    登录框、确认对话框这类小窗口不该被铺满整屏，挪过去就行。
+    """
+    try:
+        r = window_rect(hwnd)
+        if not r:
+            return False
+        w, h = r[2] - r[0], r[3] - r[1]
+        l, t, rr, b = work
+        x = l + max(0, ((rr - l) - w) // 2)
+        y = t + max(0, ((b - t) - h) // 2)
+        return bool(user32.SetWindowPos(hwnd, c_void_p(0), x, y, 0, 0,
+                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
     except Exception:
         return False
 
@@ -567,7 +625,7 @@ class Tray:
         self.icon = make_solid_icon() or default_icon()
         self.alive = True
         self._build_window()
-        self._add_icon(tooltip)
+        self.icon_ok, self.icon_err = self._add_icon(tooltip)
 
     def _build_window(self):
         hinst = kernel32.GetModuleHandleW(None)
@@ -577,8 +635,12 @@ class Tray:
         wc.hInstance = hinst
         wc.lpszClassName = self.CLASS_NAME
         user32.RegisterClassExW(byref(wc))
-        self.hwnd = user32.CreateWindowExW(0, self.CLASS_NAME, "AutoPlace", 0,
-                                           0, 0, 0, 0, HWND_MESSAGE, None, hinst, None)
+        # 用普通隐藏窗口而非 HWND_MESSAGE：message-only 窗口在 Win10/11 上
+        # 归属的桌面/线程不固定，Shell 通知区域有时不给它分配图标槽位。
+        # WS_POPUP 不显示，WS_EX_TOOLWINDOW 保证不占任务栏和 Alt-Tab。
+        self.hwnd = user32.CreateWindowExW(
+            WS_EX_TOOLWINDOW, self.CLASS_NAME, "AutoPlace", WS_POPUP,
+            0, 0, 0, 0, None, None, hinst, None)
 
     def _nic(self, tooltip=""):
         nid = NOTIFYICONDATAW()
@@ -591,9 +653,24 @@ class Tray:
         nid.szTip = tooltip[:120]
         return nid
 
-    def _add_icon(self, tooltip):
-        nid = self._nic(tooltip)
-        shell32.Shell_NotifyIconW(NIM_ADD, byref(nid))
+    def _add_icon(self, tooltip, retries=3):
+        """加图标；查返回值，失败重试。返回 (成功, 最后一次错误码)。
+
+        Shell 还没就绪（开机早期、Explorer 重启中）时 NIM_ADD 会返回 0，
+        以前静默失败，从日志上完全看不出托盘为什么没图标。
+        """
+        if not self.hwnd:
+            return False, -1
+        for i in range(retries):
+            nid = self._nic(tooltip)
+            if shell32.Shell_NotifyIconW(NIM_ADD, byref(nid)):
+                # v4 才支持 lParam 携带消息类型，菜单不会错位
+                nid.uVersion = NOTIFYICON_VERSION_4
+                shell32.Shell_NotifyIconW(NIM_SETVERSION, byref(nid))
+                return True, 0
+            if i < retries - 1:
+                time.sleep(0.5)
+        return False, ctypes.get_last_error()
 
     def set_tip(self, tooltip):
         if not self.hwnd:
@@ -611,7 +688,8 @@ class Tray:
                     self.on_command("show")
                 return 0
             if msg == self.taskbar_created:
-                self._add_icon("AutoPlace 运行中")
+                # Explorer 重启后图标会消失，必须重新注册
+                self.icon_ok, self.icon_err = self._add_icon("AutoPlace 运行中")
                 return 0
             if msg == WM_CLOSE:
                 self.stop()
@@ -733,3 +811,36 @@ def pump(timeout=0):
     while user32.PeekMessageW(byref(msg), None, 0, 0, 1):
         user32.TranslateMessage(byref(msg))
         user32.DispatchMessageW(byref(msg))
+
+
+class UserMoveHook:
+    """监听「用户亲手拖动/缩放窗口结束」这一个事件。
+
+    关键区别：EVENT_SYSTEM_MOVESIZEEND 只在用户用鼠标拖标题栏或拉边框时触发，
+    程序自己调 SetWindowPos 不会触发。所以它能精确区分「用户想把它放在这」
+    和「软件自己把窗口挪走了」—— 这是旧版 seen 集合做不到的。
+    """
+
+    def __init__(self, callback):
+        self.callback = callback
+        self._proc = EVENTPROC(self._on_event)
+        self.handle = None
+
+    def _on_event(self, hook, event, hwnd, id_object, id_child, tid, ts):
+        if not hwnd:
+            return
+        try:
+            self.callback(int(hwnd))
+        except Exception:
+            pass
+
+    def install(self):
+        self.handle = user32.SetWinEventHook(
+            EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, None, self._proc,
+            0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+        return bool(self.handle)
+
+    def uninstall(self):
+        if self.handle:
+            user32.UnhookWinEvent(self.handle)
+        self.handle = None
