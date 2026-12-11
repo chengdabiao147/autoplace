@@ -19,6 +19,7 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+ole32 = ctypes.WinDLL("ole32", use_last_error=True)
 
 # ---------------------------------------------------------------- 常量
 
@@ -124,6 +125,40 @@ class GUID(Structure):
         ("Data3", wintypes.WORD),
         ("Data4", ctypes.c_ubyte * 8),
     ]
+
+
+class PROPERTYKEY(Structure):
+    _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
+
+
+class PROPVARIANT(Structure):
+    # x64 下 24 字节：vt + 3×reserved(=8) + union(16)
+    _fields_ = [
+        ("vt", wintypes.WORD),
+        ("wReserved1", wintypes.WORD),
+        ("wReserved2", wintypes.WORD),
+        ("wReserved3", wintypes.WORD),
+        ("p", c_void_p),
+        ("p2", c_void_p),
+    ]
+
+
+VT_LPWSTR = 31
+IID_IPropertyStore = GUID()
+IID_IPropertyStore.Data1 = 0x886D8EEB
+IID_IPropertyStore.Data2 = 0x8CF2
+IID_IPropertyStore.Data3 = 0x4446
+for _i, _b in enumerate((0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99)):
+    IID_IPropertyStore.Data4[_i] = _b
+
+# PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 5
+PKEY_AppUserModel_ID = PROPERTYKEY()
+PKEY_AppUserModel_ID.fmtid.Data1 = 0x9F4C2855
+PKEY_AppUserModel_ID.fmtid.Data2 = 0x9F79
+PKEY_AppUserModel_ID.fmtid.Data3 = 0x4B39
+for _i, _b in enumerate((0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3)):
+    PKEY_AppUserModel_ID.fmtid.Data4[_i] = _b
+PKEY_AppUserModel_ID.pid = 5
 
 
 class NOTIFYICONDATAW(Structure):
@@ -305,6 +340,12 @@ kernel32.GetApplicationUserModelId.argtypes = [wintypes.HANDLE, POINTER(wintypes
                                                c_wchar_p]
 kernel32.GetApplicationUserModelId.restype = ctypes.c_long
 
+shell32.SHGetPropertyStoreForWindow.argtypes = [wintypes.HWND, POINTER(GUID),
+                                                POINTER(c_void_p)]
+shell32.SHGetPropertyStoreForWindow.restype = ctypes.c_long
+ole32.PropVariantClear.argtypes = [POINTER(PROPVARIANT)]
+ole32.PropVariantClear.restype = ctypes.c_long
+
 user32.GetWindowRect.argtypes = [wintypes.HWND, POINTER(RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
 
@@ -429,6 +470,49 @@ def app_user_model_id(pid):
         return ""
     finally:
         kernel32.CloseHandle(h)
+
+
+def _callvt(obj, index, restype, *argtypes):
+    """按 vtable 下标调 COM 方法。"""
+    vtbl = ctypes.cast(obj, POINTER(POINTER(c_void_p)))[0]
+    return ctypes.WINFUNCTYPE(restype, c_void_p, *argtypes)(vtbl[index])
+
+
+def window_app_id(hwnd):
+    """窗口的 AppUserModelID（如 Microsoft.WindowsCalculator_8wekyb3d8bbwe!App）。
+
+    UWP 窗口基本都由 ApplicationFrameHost.exe 代管，进程本身的 AUMID 是空的，
+    只有窗口属性里才有真实值 —— 取不到这里就永远匹配不上 UWP 应用。
+    """
+    ps = c_void_p()
+    try:
+        hr = shell32.SHGetPropertyStoreForWindow(int(hwnd), byref(IID_IPropertyStore),
+                                                 byref(ps))
+    except Exception:
+        return ""
+    if hr != 0 or not ps:
+        return ""
+    pv = PROPVARIANT()
+    try:
+        # IPropertyStore::GetValue 是 vtable 第 5 个方法
+        getval = _callvt(ps, 5, ctypes.c_long, POINTER(PROPERTYKEY), POINTER(PROPVARIANT))
+        # 注意：属性存在时这里返回 S_FALSE(0x1)，不是 S_OK(0x0)，只有 <0 才是真失败
+        if getval(ps, byref(PKEY_AppUserModel_ID), byref(pv)) < 0:
+            return ""
+        if pv.vt == VT_LPWSTR and pv.p:
+            return ctypes.cast(pv.p, c_wchar_p).value or ""
+        return ""
+    except Exception:
+        return ""
+    finally:
+        try:
+            ole32.PropVariantClear(byref(pv))
+        except Exception:
+            pass
+        try:
+            _callvt(ps, 2, ctypes.c_ulong)(ps)      # Release
+        except Exception:
+            pass
 
 
 def window_rect(hwnd):

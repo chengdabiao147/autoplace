@@ -62,6 +62,9 @@ IID_IShellFolder = _guid(0x000214E6, 0x0000, 0x0000,
 
 SHCONTF_FOLDERS = 0x20
 SHCONTF_NONFOLDERS = 0x40
+
+# UWP/商店应用的规则键前缀（与 autoplace.py 保持一致）
+UWP_PREFIX = "uwp:"
 SHGDN_NORMAL = 0x0000
 SHGDN_FORPARSING = 0x8000
 # IShellFolder vtable 下标（含 IUnknown 三个）
@@ -423,14 +426,33 @@ def from_apps_folder():
             finally:
                 ole32.CoTaskMemFree(item)
 
-            if not parsing or not parsing.lower().endswith(".exe"):
+            if not parsing:
                 continue
-            if _should_skip(display) or _should_skip_path(parsing):
+            pl = parsing.lower()
+            if pl.endswith(".exe"):
+                key = os.path.basename(pl)
+            else:
+                # UWP/打包应用：parsing name 是 AUMID（形如
+                # Microsoft.WindowsCalculator_8wekyb3d8bbwe!App，可能带
+                # shell:AppsFolder\ 前缀）。用 uwp: 前缀作规则键，
+                # 运行时按窗口的 PKEY_AppUserModel_ID 匹配。
+                aumid = parsing.replace("/", "\\").rsplit("\\", 1)[-1].strip()
+                if "!" not in aumid:
+                    continue
+                key = UWP_PREFIX + aumid.lower()
+                parsing_for_path = ""
+            if _should_skip(display):
                 continue
+            if pl.endswith(".exe"):
+                if _should_skip_path(parsing):
+                    continue
+                path_val = parsing
+            else:
+                path_val = parsing
             out.append({
-                "exe": os.path.basename(parsing).lower(),
-                "name": (display or os.path.basename(parsing)).strip(),
-                "path": parsing,
+                "exe": key,
+                "name": (display or key).strip(),
+                "path": path_val,
                 "running": False,
                 "source": "apps",
             })

@@ -569,14 +569,19 @@ class Engine:
             exe = (path.rsplit("\\", 1)[-1] or "").lower()
             if not exe:
                 return
-            if exe in {e.lower() for e in self.cfg.get("ignore_exe", [])}:
-                return
 
             # UWP/商店应用：窗口进程常是 ApplicationFrameHost.exe，按 exe 名
-            # 永远对不上。改拿进程 AUMID 作匹配键，规则里写成 "uwp:<AUMID>"。
+            # 永远对不上，而且它一般在 ignore_exe 里。所以先拿窗口 AUMID，
+            # 拿到了就以 "uwp:<AUMID>" 为身份，不再受 ignore_exe 限制。
             aumid = ""
             if exe in UWP_HOST_EXES:
-                aumid = winapi.app_user_model_id(pid.value)
+                # 代管窗口只能从窗口属性取，进程本身没有 AUMID
+                aumid = winapi.app_user_model_id(pid.value) or winapi.window_app_id(hwnd)
+                aumid = (aumid or "").lower()
+
+            if not aumid and exe in {e.lower() for e in self.cfg.get("ignore_exe", [])}:
+                return
+
             rules = self.cfg.get("rules") or {}
             if aumid:
                 candidates = _rules_for(rules, UWP_PREFIX + aumid) or _rules_for(rules, exe)

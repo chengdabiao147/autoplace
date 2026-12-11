@@ -212,10 +212,14 @@ function rowHtml(a, i) {
   const target = rule.target || "default";
   const max = rule.maximize === undefined ? null : rule.maximize;
   const running = a.running ? '<span class="badge">运行中</span>' : "";
+  // UWP 的键是 uwp:<AUMID>，直接显示太长，截到包族名就行
+  const exeLabel = a.exe.startsWith("uwp:")
+    ? "UWP · " + a.exe.slice(4).split("!")[0]
+    : a.exe;
   return `<tr data-i="${i}">
     <td>
       <div class="name">${esc(a.name)}${running}</div>
-      <div class="exe">${esc(a.exe)}</div>
+      <div class="exe">${esc(exeLabel)}</div>
     </td>
     <td class="sel">
       <select class="t" data-exe="${esc(a.exe)}">
