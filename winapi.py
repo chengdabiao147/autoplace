@@ -10,6 +10,7 @@
 """
 
 import ctypes
+import os
 import time
 from ctypes import (WINFUNCTYPE, POINTER, Structure, Union, byref, sizeof,
                     c_void_p, c_int, c_uint, c_long, c_ulong, c_wchar, c_wchar_p)
@@ -688,6 +689,33 @@ def default_icon():
     return user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
 
 
+# icon.ico 与 winapi.py 同目录；找不到就回退自绘方块
+ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x0010
+SM_CXSMICON = 49
+
+user32.LoadImageW.argtypes = [wintypes.HINSTANCE, c_wchar_p, wintypes.UINT,
+                              c_int, c_int, wintypes.UINT]
+user32.LoadImageW.restype = wintypes.HANDLE
+user32.GetSystemMetrics.argtypes = [c_int]
+user32.GetSystemMetrics.restype = c_int
+
+
+def load_icon_file(path=None, size=None):
+    """从 .ico 加载托盘图标，按系统小图标尺寸取对应那一档。"""
+    path = path or ICON_FILE
+    try:
+        if not os.path.exists(path):
+            return None
+        if not size:
+            size = user32.GetSystemMetrics(SM_CXSMICON) or 16
+        h = user32.LoadImageW(None, path, IMAGE_ICON, size, size, LR_LOADFROMFILE)
+        return h or None
+    except Exception:
+        return None
+
+
 # ---------------------------------------------------------------- 托盘
 
 class Tray:
@@ -706,7 +734,7 @@ class Tray:
         self.hwnd = None
         self._wndproc = WNDPROC(self._proc)   # 必须保住引用
         self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
-        self.icon = make_solid_icon() or default_icon()
+        self.icon = load_icon_file() or make_solid_icon() or default_icon()
         self.alive = True
         self._build_window()
         self.icon_ok, self.icon_err = self._add_icon(tooltip)

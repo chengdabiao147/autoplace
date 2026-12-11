@@ -56,7 +56,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"error": str(e)}, 500)
             return
         if path == "/favicon.ico":
-            self._send(204, b"")
+            try:
+                with open(os.path.join(BASE, "icon.ico"), "rb") as f:
+                    self._send(200, f.read(), "image/x-icon")
+            except OSError:
+                self._send(204, b"")
             return
         self._send(404, "not found", "text/plain")
 
