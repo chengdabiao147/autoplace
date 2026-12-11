@@ -58,6 +58,15 @@ BOOT_SWEEP_DELAY = 1.0  # 启动后等这么久再补扫，让钩子和显示器
 UWP_HOST_EXES = {"applicationframehost.exe"}
 UWP_PREFIX = "uwp:"
 
+# 父进程链回溯时跳过的系统壳：它们几乎总是祖先，且不该被当成
+# 「用户打开的那个程序」，否则给 explorer 配的规则会误伤一大片。
+CHAIN_SKIP = {
+    "explorer.exe", "svchost.exe", "services.exe", "wininit.exe",
+    "winlogon.exe", "csrss.exe", "smss.exe", "dwm.exe",
+    "searchhost.exe", "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe", "runtimebroker.exe", "conhost.exe",
+}
+
 # 这些进程的窗口不该被搬：系统壳、输入法候选框、UWP 容器
 DEFAULT_IGNORE = [
     "applicationframehost.exe",
@@ -85,12 +94,14 @@ DEFAULT_CONFIG = {
 
 
 def log(msg):
-    if sys.stdout is None:      # pythonw 下没有 stdout
-        return
-    try:
-        print(msg, flush=True)
-    except Exception:
-        pass
+    """诊断信息。pythonw 下没有 stdout，直接丢就没人看得到，所以落文件。"""
+    if sys.stdout is not None:
+        try:
+            print(msg, flush=True)
+            return
+        except Exception:
+            pass
+    event(msg)
 
 
 # ---------------------------------------------------------------- 保活辅助
@@ -396,6 +407,11 @@ class Engine:
         self.monitors = []
         self.monitors_ts = 0
         self._last_result = ""
+        # 最近出现过、但没有任何规则命中的窗口进程（走的是默认去处）。
+        # 设置页据此提示「你打开的 WPS 其实是 wps.exe」，用户点一下就能加规则。
+        self.orphans = {}            # exe/uwp:xxx -> {exe,title,path,ts,count}
+        self.orphans_lock = threading.Lock()
+        self._move_fail = {}         # hwnd -> (ts, 错误码)，压住重复日志
 
     # ---------------- 显示器缓存（1 秒）
 
@@ -559,6 +575,9 @@ class Engine:
             ex = user32.GetWindowLongW(hwnd, winapi.GWL_EXSTYLE)
             if ex & winapi.WS_EX_TOOLWINDOW and not (ex & winapi.WS_EX_APPWINDOW):
                 return
+            # 坐标在 -25000 那种隐藏窗口（部分程序会留一个），移动必然失败
+            if winapi.offscreen(hwnd):
+                return
 
             pid = ctypes.c_ulong()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -583,17 +602,31 @@ class Engine:
                 return
 
             rules = self.cfg.get("rules") or {}
+            ident = exe
             if aumid:
-                candidates = _rules_for(rules, UWP_PREFIX + aumid) or _rules_for(rules, exe)
+                ident = UWP_PREFIX + aumid
+                candidates = _rules_for(rules, ident) or _rules_for(rules, exe)
             elif exe in UWP_HOST_EXES:
                 # 代管窗口但拿不到 AUMID：无从判断是哪个应用，别乱动
                 return
             else:
                 candidates = _rules_for(rules, exe)
+                if not candidates:
+                    # 壳进程 + 启动器：窗口其实属于另一个 exe。
+                    # WeGame 的窗口在 browser.exe、百度网盘在 BaiduNetdiskUnite.exe，
+                    # 用户配的却是启动器名。沿父进程链找配了规则的祖先。
+                    for anc in winapi.ancestor_exes(pid.value, 5):
+                        if anc == exe or anc in CHAIN_SKIP:
+                            continue
+                        c = _rules_for(rules, anc)
+                        if c:
+                            candidates, ident = c, anc
+                            break
 
             tbuf = ctypes.create_unicode_buffer(512)
             user32.GetWindowTextW(hwnd, tbuf, 512)
-            title = tbuf.value.lower()
+            title_raw = tbuf.value
+            title = title_raw.lower()
 
             # 同一 exe 可以有多条规则（config.json 里写成数组），按顺序取第一条
             # 标题命中的；没写 title 的规则视为通配。
@@ -606,6 +639,12 @@ class Engine:
                 break
             rule = {k.lower(): v for k, v in rule.items()}
             target = rule.get("target") or self.cfg.get("default_target", "none")
+
+            # 没配规则、直接吃默认值的窗口进程，记下来给设置页提示用。
+            # 典型：用户给「雷神加速器」选了屏，实际窗口是 leigod.exe。
+            if not candidates:
+                self._note_orphan(ident, exe, path, title_raw)
+
             if target in (None, "", "none"):
                 return
 
@@ -656,11 +695,18 @@ class Engine:
 
             if not already or regrown:
                 if small:
-                    winapi.move_keep_size(hwnd, mon["work"])
+                    ok = winapi.move_keep_size(hwnd, mon["work"])
                 else:
-                    winapi.move_to_workarea(hwnd, mon["work"], maximize)
-                self._last_moved = True
-                rect = winapi.window_rect(hwnd)
+                    ok = winapi.move_to_workarea(hwnd, mon["work"], maximize)
+                if ok:
+                    self._last_moved = True
+                    rect = winapi.window_rect(hwnd)
+                else:
+                    # 权限不足（管理员进程的窗口）或被系统拒绝：
+                    # 以前这里当作成功，日志谎报「移动 N 个窗口」，还把窗口
+                    # 记成「已就位」之后不再重试。现在如实记录并留待下次。
+                    self._log_move_fail(hwnd, pid.value, exe)
+                    return
             else:
                 self._last_settled = True
             if rect:
@@ -673,6 +719,69 @@ class Engine:
         except Exception as e:
             log(f"定位失败：{e!r}")
 
+    # ---------------- 未匹配窗口 / 移动失败记录
+
+    def _note_orphan(self, ident, exe, path, title):
+        """记下「没有规则命中、直接吃默认去处」的窗口进程。
+
+        设置页拿它提示：你打开的 WPS，窗口其实属于 wps.exe。
+        """
+        now = time.time()
+        with self.orphans_lock:
+            cur = self.orphans.get(ident)
+            if cur:
+                cur["ts"] = now
+                cur["count"] = cur.get("count", 0) + 1
+                if title:
+                    cur["title"] = title
+            else:
+                self.orphans[ident] = {"exe": exe, "path": path,
+                                       "title": title, "ts": now, "count": 1}
+                if len(self.orphans) > 40:
+                    oldest = min(self.orphans, key=lambda k: self.orphans[k]["ts"])
+                    self.orphans.pop(oldest, None)
+
+    def orphan_list(self, limit=12, ttl=3600):
+        now = time.time()
+        with self.orphans_lock:
+            for k in [k for k, v in self.orphans.items() if now - v["ts"] > ttl]:
+                self.orphans.pop(k, None)
+            items = [(k, dict(v)) for k, v in self.orphans.items()]
+        items.sort(key=lambda kv: -kv[1]["ts"])
+        out = []
+        for k, v in items[:limit]:
+            v["key"] = k
+            v["age"] = int(now - v["ts"])
+            out.append(v)
+        return out
+
+    def _log_move_fail(self, hwnd, pid, exe):
+        """移动失败的日志：同一个窗口同一错误码，10 分钟内只记一次。"""
+        code = winapi.last_move_error()
+        now = time.time()
+        prev = self._move_fail.get(hwnd)
+        if prev and now - prev[0] < 600 and prev[1] == code:
+            return
+        if len(self._move_fail) > 300:
+            self._move_fail.clear()
+        self._move_fail[hwnd] = (now, code)
+
+        if code == 5:
+            if winapi.is_elevated_process(pid) and not winapi.self_elevated():
+                why = "该程序以管理员身份运行，AutoPlace 权限不够；请以管理员身份启动 AutoPlace"
+            elif winapi.self_elevated():
+                why = "系统拒绝写入（错误 5），窗口可能由受保护进程托管"
+            else:
+                why = ("系统拒绝写入（错误 5）：该程序可能以更高权限运行，"
+                       "试试以管理员身份启动 AutoPlace")
+        elif code == 87:
+            why = "参数无效（错误 87）"
+        elif code == 1400:
+            why = "窗口句柄已失效（错误 1400）"
+        else:
+            why = ("系统错误 %s" % code) if code else "位置没有生效（可能被程序立即改回）"
+        log(f"无法移动 {exe or '未知程序'} 的窗口：{why}")
+
     # ---------------- 状态与配置（给界面用）
 
     def state(self):
@@ -682,6 +791,7 @@ class Engine:
             "monitors": scanner.monitor_summary(),
             "apps": apps,
             "config": self.cfg,
+            "orphans": self.orphan_list(),
             "running": True,
         }
 

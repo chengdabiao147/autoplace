@@ -18,6 +18,7 @@ from ctypes import wintypes
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 ole32 = ctypes.WinDLL("ole32", use_last_error=True)
@@ -53,6 +54,28 @@ MONITORINFOF_PRIMARY = 1
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 MAX_PATH = 260
+TH32CS_SNAPPROCESS = 0x00000002
+TOKEN_QUERY = 0x0008
+TOKEN_ELEVATION_CLASS = 20
+
+
+class PROCESSENTRY32W(Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", c_void_p),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", c_wchar * MAX_PATH),
+    ]
+
+
+class TOKEN_ELEVATION(Structure):
+    _fields_ = [("TokenIsElevated", wintypes.DWORD)]
 
 WM_APP = 0x8000
 WM_TRAY = WM_APP + 1
@@ -341,6 +364,20 @@ kernel32.GetApplicationUserModelId.argtypes = [wintypes.HANDLE, POINTER(wintypes
                                                c_wchar_p]
 kernel32.GetApplicationUserModelId.restype = ctypes.c_long
 
+kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, POINTER(PROCESSENTRY32W)]
+kernel32.Process32FirstW.restype = wintypes.BOOL
+kernel32.Process32NextW.argtypes = [wintypes.HANDLE, POINTER(PROCESSENTRY32W)]
+kernel32.Process32NextW.restype = wintypes.BOOL
+
+advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                      POINTER(wintypes.HANDLE)]
+advapi32.OpenProcessToken.restype = wintypes.BOOL
+advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_uint, c_void_p,
+                                         wintypes.DWORD, POINTER(wintypes.DWORD)]
+advapi32.GetTokenInformation.restype = wintypes.BOOL
+
 shell32.SHGetPropertyStoreForWindow.argtypes = [wintypes.HWND, POINTER(GUID),
                                                 POINTER(c_void_p)]
 shell32.SHGetPropertyStoreForWindow.restype = ctypes.c_long
@@ -445,12 +482,97 @@ def process_path(pid):
 
 
 def is_elevated_process(pid):
-    """抢占式判断：能不能打开该进程的窗口（管理员进程普通权限动不了）。"""
+    """该进程是否以提升权限（管理员）运行。
+
+    以前拿「OpenProcess 能否成功」当依据，对雷神加速器这类以管理员启动、
+    但允许查询的进程会误判成普通权限，日志里就说不出真正原因。
+    改为读令牌的 TokenElevation —— 这才是 UIPI 挡住 SetWindowPos 的成因。
+    """
     h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if h:
-        kernel32.CloseHandle(h)
+    if not h:
         return False
-    return True
+    try:
+        tok = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(h, TOKEN_QUERY, byref(tok)):
+            return False
+        try:
+            el = TOKEN_ELEVATION()
+            n = wintypes.DWORD()
+            if advapi32.GetTokenInformation(tok, TOKEN_ELEVATION_CLASS,
+                                            byref(el), sizeof(el), byref(n)):
+                return bool(el.TokenIsElevated)
+            return False
+        finally:
+            kernel32.CloseHandle(tok)
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def self_elevated():
+    """本进程是否以管理员运行（决定「权限不足」提示该怎么写）。"""
+    return is_elevated_process(os.getpid())
+
+
+_PROC_SNAPSHOT = {"at": 0.0, "map": {}}
+
+
+def proc_table(max_age=2.0):
+    """pid -> (父 pid, exe 文件名) 的全表快照，2 秒内复用。
+
+    Toolhelp 快照一次拿全表，比逐个 OpenProcess 便宜；命中缓存时开销为零。
+    """
+    now = time.time()
+    if now - _PROC_SNAPSHOT["at"] < max_age and _PROC_SNAPSHOT["map"]:
+        return _PROC_SNAPSHOT["map"]
+    table = {}
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap and snap != wintypes.HANDLE(-1).value:
+        try:
+            e = PROCESSENTRY32W()
+            e.dwSize = sizeof(PROCESSENTRY32W)
+            if kernel32.Process32FirstW(snap, byref(e)):
+                while True:
+                    table[e.th32ProcessID] = (e.th32ParentProcessID, e.szExeFile)
+                    if not kernel32.Process32NextW(snap, byref(e)):
+                        break
+        finally:
+            kernel32.CloseHandle(snap)
+    if table:
+        _PROC_SNAPSHOT["at"] = now
+        _PROC_SNAPSHOT["map"] = table
+    return table
+
+
+def parent_pid(pid):
+    row = proc_table().get(int(pid))
+    return row[0] if row else 0
+
+
+def ancestor_exes(pid, depth=5):
+    """沿父进程链向上取 exe 文件名（不含自身，由近到远）。
+
+    WeGame、百度网盘这类程序，窗口属于子进程（browser.exe、
+    BaiduNetdiskUnite.exe），用户配的却是启动器的名字。拿到祖先链
+    才能按「用户认识的那个 exe」去匹配。
+    """
+    table = proc_table()
+    out = []
+    cur = int(pid)
+    for _ in range(max(1, depth)):
+        row = table.get(cur)
+        if not row:
+            break
+        ppid, exe = row
+        if not ppid or ppid == cur:
+            break
+        parent = table.get(ppid)
+        if not parent:
+            break
+        name = (parent[1] or "").lower()
+        if name and name not in out:
+            out.append(name)
+        cur = ppid
+    return out
 
 
 def app_user_model_id(pid):
@@ -524,6 +646,37 @@ def window_rect(hwnd):
     return None
 
 
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+
+def virtual_screen():
+    """所有显示器拼起来的虚拟桌面矩形 (l, t, r, b)。"""
+    l = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+    t = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    w = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+    h = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+    return (l, t, l + w, t + h)
+
+
+def rects_intersect(a, b):
+    return not (a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3])
+
+
+def offscreen(hwnd):
+    """窗口是否完全落在虚拟桌面之外。
+
+    有些程序会留一个坐标 -25000 之类的隐藏窗口（IsWindowVisible 仍报 True），
+    对它们调 SetWindowPos 必然失败，只会在日志里刷「无法移动」。
+    """
+    r = window_rect(hwnd)
+    if not r:
+        return True
+    return not rects_intersect(r, virtual_screen())
+
+
 # ---------------------------------------------------------------- 窗口
 
 def list_windows(exclude_pids=()):
@@ -574,12 +727,30 @@ def list_windows(exclude_pids=()):
     return out
 
 
+_MOVE_ERR = {"code": 0, "hwnd": 0}
+
+
+def last_move_error():
+    """最近一次移动失败的系统错误码（0 表示成功）。"""
+    return _MOVE_ERR["code"]
+
+
+def _record_move(hwnd, ok, code=0):
+    _MOVE_ERR["hwnd"] = int(hwnd)
+    _MOVE_ERR["code"] = 0 if ok else (code or ctypes.get_last_error() or 1)
+    return ok
+
+
 def move_to_workarea(hwnd, work, maximize=True):
     """把窗口搬到 work 矩形（l,t,r,b）内并按需最大化。
 
     已最大化的窗口必须先还原，否则 SetWindowPos 的尺寸会被系统忽略。
     跨显示器时两块屏 DPI 不同，第一次 SetWindowPos 的尺寸会被按旧 DPI 放大，
     所以非最大化的情况下连设两次，第二次才落在真实像素上。
+
+    返回是否真的落到了目标区域。以前无条件 return True，导致权限不足
+    （管理员进程的窗口，SetWindowPos 返回 0 / 错误 5）时上层以为移成功了，
+    日志还在报「移动 1 个窗口」。
     """
     try:
         if user32.IsIconic(hwnd):
@@ -589,34 +760,58 @@ def move_to_workarea(hwnd, work, maximize=True):
 
         l, t, r, b = work
         flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
-        user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t, flags)
+        ok = bool(user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t, flags))
+        code = ctypes.get_last_error()
         if maximize:
             user32.ShowWindow(hwnd, SW_MAXIMIZE)
         else:
-            user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t,
-                                SWP_NOZORDER | SWP_NOACTIVATE)
-        return True
+            ok = bool(user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t,
+                                          SWP_NOZORDER | SWP_NOACTIVATE)) or ok
+            code = ctypes.get_last_error() or code
+
+        if not ok:
+            return _record_move(hwnd, False, code)
+
+        # 系统调用成功也可能被应用立刻改回去，最终以真实位置为准
+        rect = window_rect(hwnd)
+        if not rect:
+            return _record_move(hwnd, False, code)
+        cx = (rect[0] + rect[2]) // 2
+        cy = (rect[1] + rect[3]) // 2
+        inside = (l - 8 <= cx <= r + 8) and (t - 8 <= cy <= b + 8)
+        return _record_move(hwnd, inside, code)
     except Exception:
-        return False
+        return _record_move(hwnd, False)
 
 
 def move_keep_size(hwnd, work):
     """只把窗口挪到 work 区域中央，保持原尺寸不变。
 
     登录框、确认对话框这类小窗口不该被铺满整屏，挪过去就行。
+    同样返回是否真的落到了目标区域。
     """
     try:
         r = window_rect(hwnd)
         if not r:
-            return False
+            return _record_move(hwnd, False)
         w, h = r[2] - r[0], r[3] - r[1]
         l, t, rr, b = work
         x = l + max(0, ((rr - l) - w) // 2)
         y = t + max(0, ((b - t) - h) // 2)
-        return bool(user32.SetWindowPos(hwnd, c_void_p(0), x, y, 0, 0,
-                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+        ok = bool(user32.SetWindowPos(hwnd, c_void_p(0), x, y, 0, 0,
+                                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+        code = ctypes.get_last_error()
+        if not ok:
+            return _record_move(hwnd, False, code)
+        after = window_rect(hwnd)
+        if not after:
+            return _record_move(hwnd, False, code)
+        cx = (after[0] + after[2]) // 2
+        cy = (after[1] + after[3]) // 2
+        inside = (l - 8 <= cx <= rr + 8) and (t - 8 <= cy <= b + 8)
+        return _record_move(hwnd, inside, code)
     except Exception:
-        return False
+        return _record_move(hwnd, False)
 
 
 def window_monitor_index(hwnd, monitors):

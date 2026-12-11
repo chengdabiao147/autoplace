@@ -130,6 +130,23 @@
   .toast.show { opacity: 1; transform: none; }
   .toast.err { background: var(--warn); }
   .empty { color: var(--muted); padding: 24px; text-align: center; }
+
+  /* 未匹配窗口：最近打开但没配规则的程序 */
+  #orphanCard { display: none; }
+  .orph {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 0; border-top: 1px solid var(--line);
+  }
+  .orph:first-child { border-top: none; }
+  .orph .oi { flex: 1; min-width: 0; }
+  .orph .oi .name {
+    font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .orph .oi .exe {
+    font-size: 11px; color: var(--muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .orph button { padding: 4px 10px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -162,6 +179,15 @@
     </div>
   </div>
 
+  <div class="card" id="orphanCard">
+    <div class="row" style="margin-bottom:4px">
+      <span style="font-weight:600">最近打开、但没配规则的程序</span>
+      <span style="flex:1"></span>
+      <span class="mono">现在跟着上面的默认去处走</span>
+    </div>
+    <div id="orphans"></div>
+  </div>
+
   <div class="card">
     <div class="row">
       <input type="search" class="search" id="q" placeholder="搜索程序名或 exe…">
@@ -191,7 +217,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
-let STATE = { monitors: [], apps: [], config: {} };
+let STATE = { monitors: [], apps: [], config: {}, orphans: [] };
 let ROWS = [];
 
 function monitorLabel(target) {
@@ -273,6 +299,58 @@ async function loadState() {
     STATE.config.default_maximize !== false;
   renderMonitors();
   renderRows();
+  renderOrphans();
+}
+
+function keyLabel(key) {
+  return key.startsWith("uwp:") ? "UWP · " + key.slice(4).split("!")[0] : key;
+}
+
+function renderOrphans() {
+  const card = document.getElementById("orphanCard");
+  const box = document.getElementById("orphans");
+  const list = STATE.orphans || [];
+  // 已经配了规则的就不再提示（用户刚点完按钮时会出现这种短暂状态）
+  const rules = STATE.config.rules || {};
+  const rest = list.filter(o => !rules[o.key]);
+  if (!rest.length) { card.style.display = "none"; return; }
+  card.style.display = "";
+  box.innerHTML = rest.map(o => `
+    <div class="orph">
+      <div class="oi">
+        <div class="name">${esc(o.title || keyLabel(o.key))}
+          <span class="badge">${o.count || 1} 次</span></div>
+        <div class="exe">${esc(keyLabel(o.key))}</div>
+      </div>
+      <button data-key="${esc(o.key)}" data-t="primary">→ 主屏</button>
+      <button data-key="${esc(o.key)}" data-t="secondary">→ 副屏</button>
+    </div>`).join("");
+  box.querySelectorAll("button[data-key]").forEach(b => {
+    b.addEventListener("click", () => quickRule(b.dataset.key, b.dataset.t));
+  });
+}
+
+// 一键把「实际开窗口的那个 exe」写进规则。
+// 典型场景：用户配了「雷神加速器」，窗口其实是 leigod.exe。
+async function quickRule(key, target) {
+  const body = collect();
+  const rule = Object.assign({}, body.rules[key] || {});
+  rule.target = target;
+  body.rules[key] = rule;
+  const r = await fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const j = await r.json();
+  if (j.ok) {
+    STATE.config.rules = body.rules;
+    renderRows();
+    renderOrphans();
+    toast(`已添加：${keyLabel(key)} → ${monitorLabel(target)}`);
+  } else {
+    toast("保存失败：" + (j.error || "未知错误"), true);
+  }
 }
 
 function collect() {
@@ -341,6 +419,17 @@ document.getElementById("save").addEventListener("click", save);
 document.getElementById("rescan").addEventListener("click", rescan);
 document.getElementById("reload").addEventListener("click", loadState);
 loadState();
+
+// 「未匹配窗口」随时在变：开个程序就能在这里看到，不用手动刷新页面
+setInterval(async () => {
+  if (document.hidden) return;
+  try {
+    const r = await fetch("/api/state");
+    const s = await r.json();
+    STATE.orphans = s.orphans || [];
+    renderOrphans();
+  } catch (e) { /* 进程退出或重启中，忽略 */ }
+}, 6000);
 </script>
 </body>
 </html>
