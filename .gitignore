@@ -15,3 +15,9 @@ desktop_*.png
 
 # 只保留文档用的那张
 !docs/screenshot.png
+
+# 实测产生的批次结果
+tools/test-runs/
+
+# 本机实测脚本：用例表里写死了本机的应用安装路径
+tools/test_batch.py

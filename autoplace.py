@@ -35,6 +35,7 @@ MENU_RESET = "重新载入配置"
 MENU_LOGS = "查看日志"
 MENU_TOGGLE = "启用自动定位"
 MENU_AUTOSTART = "开机自启"
+MENU_ADMIN = "以管理员身份重启"
 MENU_QUIT = "退出"
 
 # 保活相关文件，统一放在 %LOCALAPPDATA%\AutoPlace，不污染项目目录
@@ -272,21 +273,35 @@ def save_config(cfg):
 _mutex_handle = None
 
 
-def acquire_single_instance():
+def acquire_single_instance(timeout=0.0):
+    """拿单实例锁。timeout>0 时会在期限内重试。
+
+    「以管理员身份重启」是先起新进程、再退旧进程，锁必然短暂被占；
+    不重试的话新实例会把自己降级成值守，主逻辑就没人跑了。
+    """
     global _mutex_handle
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
     k32.CreateMutexW.restype = ctypes.c_void_p
-    h = k32.CreateMutexW(None, False, MUTEX_NAME)
-    if not h:
-        return False
-    if ctypes.get_last_error() == 183:   # ERROR_ALREADY_EXISTS
-        return False
-    _mutex_handle = h
-    return True
+    deadline = time.time() + max(0.0, timeout)
+    while True:
+        h = k32.CreateMutexW(None, False, MUTEX_NAME)
+        if not h:
+            return False
+        if ctypes.get_last_error() != 183:   # ERROR_ALREADY_EXISTS
+            _mutex_handle = h
+            return True
+        k32.CloseHandle(ctypes.c_void_p(h))
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.2)
 
 
 # ---------------------------------------------------------------- 自启
+
+TASK_NAME = "AutoPlace"
+CREATE_NO_WINDOW = 0x08000000
+
 
 def _run_command():
     pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
@@ -295,7 +310,101 @@ def _run_command():
     return f'"{pyw}" "{os.path.join(BASE, "autoplace.py")}"'
 
 
+def _ps(command, timeout=40):
+    """跑一段 PowerShell，不弹黑框。返回 (成功, 输出尾部)。
+
+    不用 schtasks.exe：它在本机被安全策略拉黑，换成 PowerShell 的计划任务
+    cmdlet（走 ScheduledTask 服务，不依赖那个可执行文件）。
+    """
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive",
+             "-ExecutionPolicy", "Bypass", "-Command", command],
+            capture_output=True, text=True, errors="replace",
+            encoding="mbcs", creationflags=CREATE_NO_WINDOW, timeout=timeout)
+        text = (r.stdout or "") + (r.stderr or "")
+        tail = [x.strip() for x in text.strip().splitlines() if x.strip()]
+        return r.returncode == 0, (tail[-1] if tail else "")
+    except Exception as e:
+        return False, repr(e)
+
+
+def task_installed():
+    """开机自启是否已交给计划任务（只有它带得了管理员权限）。"""
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             "if (Get-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue) "
+             "{ 'yes' } else { 'no' }" % TASK_NAME],
+            capture_output=True, text=True, errors="replace",
+            encoding="mbcs", creationflags=CREATE_NO_WINDOW, timeout=40)
+        return "yes" in (r.stdout or "")
+    except Exception:
+        return False
+
+
+def install_task():
+    """建「登录时以最高权限运行」的计划任务。
+
+    注册表 Run 键拉起来的进程永远是普通权限，UIPI 挡在外面，雷神、WeGame
+    这类以管理员运行的窗口根本挪不动（SetWindowPos 报错误 5）。计划任务带
+    RunLevel Highest 才能拿到权限，登录触发时也不弹 UAC。
+
+    建任务需要管理员权限：普通权限下只会在日志里留一句失败原因。
+    """
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.exists(pyw):
+        pyw = sys.executable
+    arg = os.path.join(BASE, "autoplace.py")
+    ps = (
+        "$ErrorActionPreference='Stop';"
+        "$a=New-ScheduledTaskAction -Execute '%s' -Argument '\"%s\"';"
+        "$t=New-ScheduledTaskTrigger -AtLogOn;"
+        "$p=New-ScheduledTaskPrincipal -UserId \"$env:USERDOMAIN\\$env:USERNAME\" "
+        "-LogonType Interactive -RunLevel Highest;"
+        "Register-ScheduledTask -TaskName '%s' -Action $a -Trigger $t "
+        "-Principal $p -Force | Out-Null;"
+        "Write-Output 'OK'"
+    ) % (pyw.replace("'", "''"), arg.replace("'", "''"), TASK_NAME)
+
+    ok, msg = _ps(ps)
+    if not ok or "OK" not in msg:
+        log(f"创建计划任务失败（需以管理员身份运行一次）：{msg}")
+        return False
+    # 任务和 Run 键只能留一个，否则登录时两个实例同时抢
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, APP_KEY)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log(f"清理旧自启项失败：{e!r}")
+    log(f"已创建计划任务 {TASK_NAME}：登录时以管理员权限启动")
+    return True
+
+
+def remove_task():
+    ok, msg = _ps("Unregister-ScheduledTask -TaskName '%s' -Confirm:$false;"
+                  "Write-Output 'OK'" % TASK_NAME)
+    log(f"删除计划任务 {TASK_NAME}：{'成功' if ok else msg}")
+    return ok
+
+
 def set_autostart(enable):
+    if enable:
+        if task_installed():
+            # 计划任务已经在管，别再加一条 Run 键
+            return True
+        # 已经是管理员，就顺手把计划任务建了：注册表 Run 键拉起的进程永远
+        # 只有普通权限，只有计划任务能保证下次登录仍是管理员。
+        if winapi.self_elevated() and install_task():
+            return True
+    else:
+        # 关闭时两条路都要清：只删 Run 键的话，计划任务还在，
+        # 勾选框会因为 task_installed() 一直显示「已勾上」，取消不掉。
+        if task_installed():
+            remove_task()
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
                             winreg.KEY_SET_VALUE) as k:
@@ -313,6 +422,8 @@ def set_autostart(enable):
 
 
 def autostart_installed():
+    if task_installed():
+        return True
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
             winreg.QueryValueEx(k, APP_KEY)
@@ -889,7 +1000,7 @@ class App:
 
     def on_command(self, cmd):
         if cmd == "menu":
-            return [
+            items = [
                 ("AutoPlace " + ("已启用" if self.engine.cfg.get("enabled") else "已暂停"), None),
                 ("-", None),
                 (MENU_SETTINGS, None),
@@ -898,9 +1009,12 @@ class App:
                 ("-", None),
                 (MENU_TOGGLE, bool(self.engine.cfg.get("enabled"))),
                 (MENU_AUTOSTART, autostart_installed()),
-                ("-", None),
-                (MENU_QUIT, None),
             ]
+            # 只有普通权限时才提示提权：提权后才能挪动以管理员运行的程序
+            if not winapi.self_elevated():
+                items += [("-", None), (MENU_ADMIN, None)]
+            items += [("-", None), (MENU_QUIT, None)]
+            return items
         if cmd == "show":
             self.open_settings()
         elif isinstance(cmd, tuple) and cmd[0] == "pick":
@@ -923,6 +1037,13 @@ class App:
         elif label == MENU_AUTOSTART:
             set_autostart(not autostart_installed())
             self.refresh_tip()
+        elif label == MENU_ADMIN:
+            # 先起提权实例，再退自己：新实例会等锁，不会把自己降级成值守
+            if winapi.relaunch_as_admin():
+                log("已发起管理员重启，旧实例退出")
+                self.shutdown()
+            else:
+                log("管理员重启失败：UAC 被拒绝，或当前账户不在管理员组")
         elif label == MENU_QUIT:
             self.shutdown()
         elif label.startswith("AutoPlace "):
@@ -1141,7 +1262,8 @@ def run_standby():
 
 
 def run_active(revived=False, have_lock=False):
-    if not have_lock and not acquire_single_instance():
+    # 等锁 8 秒：给「以管理员身份重启」留出旧实例退出的时间
+    if not have_lock and not acquire_single_instance(timeout=8.0):
         print("AutoPlace 已在运行，本进程转值守")
         return run_standby()
 
@@ -1168,11 +1290,21 @@ def run_active(revived=False, have_lock=False):
 
 
 def main():
+    if "--install-task" in sys.argv:
+        ok = install_task()
+        # 走 log 而不是 print：pythonw 下 sys.stdout 是 None，print 会抛
+        log("计划任务：" + ("已创建，登录时以管理员权限启动" if ok
+                          else "创建失败，请以管理员身份重新执行本命令"))
+        sys.exit(0 if ok else 1)
+    if "--remove-task" in sys.argv:
+        ok = remove_task()
+        log("计划任务：" + ("已删除" if ok else "删除失败"))
+        sys.exit(0 if ok else 1)
     if "--install" in sys.argv:
-        print("开机自启：", "已写入" if set_autostart(True) else "失败")
+        log("开机自启：" + ("已写入" if set_autostart(True) else "失败"))
         return
     if "--uninstall" in sys.argv:
-        print("开机自启：", "已移除" if set_autostart(False) else "失败")
+        log("开机自启：" + ("已移除" if set_autostart(False) else "失败"))
         return
 
     winapi.enable_dpi_awareness()

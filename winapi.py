@@ -513,6 +513,26 @@ def self_elevated():
     return is_elevated_process(os.getpid())
 
 
+def relaunch_as_admin(params=""):
+    """以管理员身份重新拉起本程序。
+
+    UAC 档位是「不提示直接提升」(ConsentPromptBehaviorAdmin=0) 时静默生效，
+    其余档位会弹一次确认框。返回值只代表是否成功发起，不代表新进程已就绪。
+    """
+    import sys
+    sh = ctypes.WinDLL("shell32", use_last_error=True)
+    sh.ShellExecuteW.restype = ctypes.c_void_p
+    sh.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                 wintypes.LPCWSTR, wintypes.LPCWSTR, c_int]
+    script = os.path.abspath(sys.argv[0])
+    arg = '"%s"' % script
+    if params:
+        arg += " " + params
+    rc = sh.ShellExecuteW(None, "runas", sys.executable, arg,
+                          os.path.dirname(script), 1)
+    return bool(rc and rc > 32)
+
+
 _PROC_SNAPSHOT = {"at": 0.0, "map": {}}
 
 
