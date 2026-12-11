@@ -259,6 +259,9 @@ def load_config():
 def save_config(cfg):
     tmp = CONFIG_FILE + ".tmp"
     try:
+        # 新机器上 %LOCALAPPDATA%\AutoPlace 还不存在。首次运行要在这里落一份默认配置，
+        # 不能指望调用方先记过日志（event() 会顺手建目录，但顺序不保证）。
+        os.makedirs(DATA_DIR, exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
         os.replace(tmp, CONFIG_FILE)
