@@ -1,0 +1,26 @@
+[
+  {
+    "name": "计算器",
+    "launch": "shell:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+    "expect": "secondary",
+    "source": "default",
+    "wait": 40,
+    "note": "UWP：用 shell:<AUMID> 启动，窗口由 ApplicationFrameHost 承载"
+  },
+  {
+    "name": "记事本",
+    "launch": "shell:Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+    "expect": "secondary",
+    "source": "default",
+    "wait": 40,
+    "note": "UWP"
+  },
+  {
+    "name": "Edge",
+    "launch": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "expect": "primary",
+    "source": "rule",
+    "wait": 45,
+    "note": "普通程序：launch 写绝对路径；这条期望主屏，用来验证规则与兜底反向时仍然命中"
+  }
+]

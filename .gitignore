@@ -19,5 +19,5 @@ desktop_*.png
 # 实测产生的批次结果
 tools/test-runs/
 
-# 本机实测脚本：用例表里写死了本机的应用安装路径
-tools/test_batch.py
+# 本机实测用例：里面是这台机器的程序绝对路径
+tools/cases.json

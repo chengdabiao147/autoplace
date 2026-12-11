@@ -95,6 +95,31 @@ py -3 tools/make_icon.py        # 覆盖 icon.ico，并输出 tools/icon-preview
 
 **运行时不依赖 Pillow**，装完图标把 `tools/` 删掉照样能跑。
 
+## 本地实测脚本（可选）
+
+`tools/test_batch.py` 用来验证「规则到底有没有生效」：逐条启动程序，量窗口最终落在哪块屏，三态输出 `OK / WARN / FAIL`。
+
+它需要一份用例表 `tools/cases.json`（**不入库**，因为里面是你本机程序的绝对路径）：
+
+```bash
+cp tools/cases.example.json tools/cases.json   # 然后按需改成自己的程序
+py -3 tools/test_batch.py                      # 跑全部
+py -3 tools/test_batch.py --only 记事本 Edge    # 名字或路径里含关键字即可
+```
+
+用例字段：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `name` | 否 | 显示名，省略则取 exe 文件名 |
+| `launch` | 是 | 普通程序写绝对路径；UWP / 商店应用写 `shell:<AUMID>` |
+| `expect` | 否 | `primary` / `secondary`，默认副屏 |
+| `source` | 否 | 期望由 `rule`（命中规则）还是 `default`（走兜底）达成，默认 `default` |
+| `wait` | 否 | 等窗口出现的最长秒数，默认 60 |
+| `note` | 否 | 备注，只显示在结果里 |
+
+判定不只看位置：位置对、但 `events.log` 点名这个 exe 移动失败（提权进程挪不动）时打 `WARN`，避免把「程序自己记住了上次位置」误判成通过。
+
 ## 配置
 
 `config.json` 在 `%LOCALAPPDATA%\AutoPlace\config.json`，由程序自动生成，也可以手改后用托盘「重新载入配置」刷新。首次生成时 `default_target` 是 `none`（不干预），在设置页改完保存后会写回具体值。
