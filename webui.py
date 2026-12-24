@@ -15,7 +15,7 @@ UI_FILE = os.path.join(BASE, "ui.html")
 
 
 class _Handler(BaseHTTPRequestHandler):
-    server_version = "AutoPlace/1.0"
+    server_version = "AutoPlace/1.1"
 
     # 由外部注入的回调
     get_state = None

@@ -436,8 +436,9 @@ def enable_dpi_awareness():
 def list_monitors():
     """返回显示器列表（按虚拟桌面从左到右排序）。
 
-    每项：index / device / primary / work=(l,t,r,b) / rect=(l,t,r,b) / w / h
-    work 是扣除任务栏后的可用区，窗口定位一律用它。
+    每项：index / device / primary / work=(l,t,r,b) / rect=(l,t,r,b) /
+          w,h（屏幕真实分辨率，rcMonitor）/ ww,wh（工作区尺寸，rcWork）
+    work 是扣除任务栏后的可用区，窗口定位一律用它；对外展示「分辨率」用 w×h。
     """
     found = []
 
@@ -452,8 +453,10 @@ def list_monitors():
                 "primary": bool(mi.dwFlags & MONITORINFOF_PRIMARY),
                 "work": (work.left, work.top, work.right, work.bottom),
                 "rect": (rect.left, rect.top, rect.right, rect.bottom),
-                "w": work.right - work.left,
-                "h": work.bottom - work.top,
+                "w": rect.right - rect.left,
+                "h": rect.bottom - rect.top,
+                "ww": work.right - work.left,
+                "wh": work.bottom - work.top,
             })
         return True
 

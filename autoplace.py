@@ -8,6 +8,7 @@ MIT License. 零第三方依赖，只要求 Windows 10/11 + Python 3.9+。
     pythonw autoplace.py --install / --uninstall   # 开机自启
 """
 
+import copy
 import ctypes
 import json
 import os
@@ -60,6 +61,8 @@ BOOT_SWEEP_DELAY = 1.0  # 启动后等这么久再补扫，让钩子和显示器
 # UWP 应用窗口的宿主进程；真实应用靠 AUMID 区分，规则键写成 "uwp:<AUMID>"
 UWP_HOST_EXES = {"applicationframehost.exe"}
 UWP_PREFIX = "uwp:"
+# 只有浏览器进程才可能是设置页（独立 profile），其它进程无须查命令行
+BROWSER_EXES = {"msedge.exe", "chrome.exe"}
 
 # 父进程链回溯时跳过的系统壳：它们几乎总是祖先，且不该被当成
 # 「用户打开的那个程序」，否则给 explorer 配的规则会误伤一大片。
@@ -91,12 +94,14 @@ DEFAULT_CONFIG = {
     "default_maximize": False,
     "rules": {},
     "ignore_exe": DEFAULT_IGNORE,
+    "hidden_exe": [],          # 设置页里主动隐藏的扫描项，不参与窗口定位
+    "monitor_names": {},       # 设备名 -> 用户自定义别名，如 \\.\DISPLAY2 = "副屏1"
     "ignore_titles": [],       # 标题包含这些文字的窗口完全不接管（如别的窗口工具管的窗口）
     "ignore_cmdlines": [],     # 命令行包含这些文字的进程完全不接管（如 Edge 指定 profile）
     "sweep_pullback": True,    # 巡检是否把被外部工具移走的窗口拉回；False = 只管新窗口
     "small_window_ratio": 0.25,        # 小窗面积阈值（占目标屏工作区）
     "small_window_size": [520, 400],   # 低于此宽高也按小窗处理（照顾 4K 屏）
-    "recheck_ms": [300, 900],
+    "recheck_ms": [120, 900],
     "autostart": False,
 }
 
@@ -236,33 +241,100 @@ def _migrate_config():
         log("配置迁移失败：%r" % (e,))
 
 
-def load_config():
-    _migrate_config()
+def _valid_target(target):
+    if target in ("primary", "secondary", "none", "left", "right", "top", "bottom"):
+        return True
+    if isinstance(target, str):
+        t = target.strip().lower()
+        if t.startswith("monitor:") and t[8:].isdigit():
+            return True
+        if t.startswith("device:") and len(t) > 7:
+            return True
+    return False
+
+
+def _default_config():
+    """一套全新的默认配置（不与 DEFAULT_CONFIG 共享可变对象）。"""
     cfg = dict(DEFAULT_CONFIG)
     cfg["rules"] = {}
     cfg["ignore_exe"] = list(DEFAULT_IGNORE)
+    cfg["hidden_exe"] = []
+    cfg["monitor_names"] = {}
+    cfg["ignore_titles"] = []
+    cfg["ignore_cmdlines"] = []
     cfg["small_window_size"] = list(DEFAULT_CONFIG["small_window_size"])
+    cfg["recheck_ms"] = list(DEFAULT_CONFIG["recheck_ms"])
+    return cfg
+
+
+def _clean_rule(d):
+    r = {str(a).lower(): b for a, b in d.items()}
+    t = r.get("target")
+    if isinstance(t, str):
+        r["target"] = t.strip().lower()
+    return r
+
+
+def _normalize_rules(raw):
+    """规则键与条件字段统一转小写，非法条目丢弃。
+
+    手写配置里的 "Chrome.exe" / {"Title": ...} 曾导致规则静默失效甚至变通配。
+    """
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            continue
+        k = key.strip().lower()
+        if isinstance(val, dict):
+            out[k] = _clean_rule(val)
+        elif isinstance(val, list):
+            items = [_clean_rule(x) for x in val if isinstance(x, dict)]
+            if items:
+                out[k] = items
+    return out
+
+
+def _normalize_recheck(raw):
+    """recheck_ms 必须是 [先, 后] 两个非降序毫秒数，非法回落默认值。"""
+    default = list(DEFAULT_CONFIG["recheck_ms"])
+    if not isinstance(raw, list) or len(raw) != 2:
+        return default
     try:
-        with open(CONFIG_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        for k, v in data.items():
-            if k == "rules" and isinstance(v, dict):
-                cfg["rules"] = v
-            elif k == "ignore_exe" and isinstance(v, list):
-                cfg["ignore_exe"] = v
-            elif k in ("ignore_titles", "ignore_cmdlines") and isinstance(v, list):
-                cfg[k] = [str(x) for x in v if x]
-            elif k == "sweep_pullback" and isinstance(v, bool):
-                cfg[k] = v
-            elif k == "small_window_ratio" and isinstance(v, (int, float)):
-                cfg[k] = max(0.0, min(1.0, float(v)))
-            elif k == "small_window_size" and isinstance(v, list) and len(v) == 2:
-                try:
-                    cfg[k] = [max(100, int(v[0])), max(100, int(v[1]))]
-                except (TypeError, ValueError):
-                    pass
-            elif k in DEFAULT_CONFIG:
-                cfg[k] = v
+        a, b = int(raw[0]), int(raw[1])
+    except (TypeError, ValueError):
+        return default
+    if 20 <= a <= b <= 10000:
+        return [a, b]
+    return default
+
+
+def _migrate_config():
+    """旧版把 config.json 放在程序目录，第一次运行时搬一份到数据目录。
+
+    只复制不删除：旧文件留着不影响使用，用户自己删也安全。
+    """
+    if os.path.exists(CONFIG_FILE) or not os.path.exists(LEGACY_CONFIG_FILE):
+        return
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        shutil.copy2(LEGACY_CONFIG_FILE, CONFIG_FILE)
+        log("配置已迁移到 %s" % CONFIG_FILE)
+    except OSError as e:
+        log("配置迁移失败：%r" % (e,))
+
+
+def _read_config_file(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_config():
+    _migrate_config()
+    cfg = _default_config()
+    try:
+        data = _read_config_file(CONFIG_FILE)
     except FileNotFoundError:
         # 首次运行：默认不接管任何窗口。否则一装完就把所有程序往副屏拽，
         # 用户会以为中了流氓软件。让他自己在设置页选默认行为。
@@ -270,8 +342,53 @@ def load_config():
         cfg["default_maximize"] = False
         cfg["autostart"] = False      # 不偷偷塞开机自启，要就自己勾
         save_config(cfg)
+        return cfg
     except Exception as e:
-        log(f"配置读取失败，用默认值：{e!r}")
+        # 损坏/半截写入：尝试上一份自动备份；都没有才退回默认值
+        log(f"配置读取失败，尝试备份：{e!r}")
+        try:
+            data = _read_config_file(CONFIG_FILE + ".bak")
+            log("已从 config.json.bak 恢复配置")
+        except Exception:
+            log("备份也不可用，使用默认值")
+            return cfg
+
+    if not isinstance(data, dict):
+        log("配置顶层不是对象，使用默认值")
+        return cfg
+
+    # 逐字段校验类型，避免 "false"/"0" 之类的字符串被当成真值
+    for k in ("enabled", "default_maximize", "sweep_pullback", "autostart"):
+        if isinstance(data.get(k), bool):
+            cfg[k] = data[k]
+    if isinstance(data.get("default_target"), str):
+        t = data["default_target"].strip().lower()
+        if _valid_target(t):
+            cfg["default_target"] = t
+    if isinstance(data.get("rules"), (dict, list)):
+        cfg["rules"] = _normalize_rules(data.get("rules"))
+    if isinstance(data.get("ignore_exe"), list):
+        cfg["ignore_exe"] = [str(x) for x in data["ignore_exe"] if x]
+    if isinstance(data.get("hidden_exe"), list):
+        cfg["hidden_exe"] = [str(x).lower() for x in data["hidden_exe"] if x]
+    for k in ("ignore_titles", "ignore_cmdlines"):
+        if isinstance(data.get(k), list):
+            cfg[k] = [str(x) for x in data[k] if x]
+    if isinstance(data.get("monitor_names"), dict):
+        cfg["monitor_names"] = {
+            str(a): str(b).strip() for a, b in data["monitor_names"].items()
+            if a and str(b).strip()
+        }
+    ratio = data.get("small_window_ratio")
+    if isinstance(ratio, (int, float)) and not isinstance(ratio, bool):
+        cfg["small_window_ratio"] = max(0.0, min(1.0, float(ratio)))
+    size = data.get("small_window_size")
+    if isinstance(size, list) and len(size) == 2:
+        try:
+            cfg["small_window_size"] = [max(100, int(size[0])), max(100, int(size[1]))]
+        except (TypeError, ValueError):
+            pass
+    cfg["recheck_ms"] = _normalize_recheck(data.get("recheck_ms"))
     return cfg
 
 
@@ -281,6 +398,12 @@ def save_config(cfg):
         # 新机器上 %LOCALAPPDATA%\AutoPlace 还不存在。首次运行要在这里落一份默认配置，
         # 不能指望调用方先记过日志（event() 会顺手建目录，但顺序不保证）。
         os.makedirs(DATA_DIR, exist_ok=True)
+        # 覆盖前留一份上一版，配置写坏时还能从 .bak 恢复
+        if os.path.exists(CONFIG_FILE):
+            try:
+                shutil.copy2(CONFIG_FILE, CONFIG_FILE + ".bak")
+            except OSError:
+                pass
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
         os.replace(tmp, CONFIG_FILE)
@@ -351,8 +474,19 @@ def _ps(command, timeout=40):
         return False, repr(e)
 
 
-def task_installed():
-    """开机自启是否已交给计划任务（只有它带得了管理员权限）。"""
+_TASK_CACHE = (0.0, False)   # (检查时刻, 是否有计划任务)
+TASK_CACHE_SEC = 15
+
+
+def task_installed(force=False):
+    """开机自启是否已交给计划任务（只有它带得了管理员权限）。
+
+    结果缓存 15 秒：托盘右键菜单每次打开都会问，同步跑 PowerShell 会卡 1 秒以上。
+    """
+    global _TASK_CACHE
+    now = time.time()
+    if not force and now - _TASK_CACHE[0] < TASK_CACHE_SEC:
+        return _TASK_CACHE[1]
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command",
@@ -360,9 +494,11 @@ def task_installed():
              "{ 'yes' } else { 'no' }" % TASK_NAME],
             capture_output=True, text=True, errors="replace",
             encoding="mbcs", creationflags=CREATE_NO_WINDOW, timeout=40)
-        return "yes" in (r.stdout or "")
+        val = "yes" in (r.stdout or "")
     except Exception:
-        return False
+        val = False
+    _TASK_CACHE = (time.time(), val)
+    return val
 
 
 def install_task():
@@ -393,6 +529,8 @@ def install_task():
     if not ok or "OK" not in msg:
         log(f"创建计划任务失败（需以管理员身份运行一次）：{msg}")
         return False
+    global _TASK_CACHE
+    _TASK_CACHE = (time.time(), True)
     # 任务和 Run 键只能留一个，否则登录时两个实例同时抢
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
@@ -407,8 +545,11 @@ def install_task():
 
 
 def remove_task():
+    global _TASK_CACHE
     ok, msg = _ps("Unregister-ScheduledTask -TaskName '%s' -Confirm:$false;"
                   "Write-Output 'OK'" % TASK_NAME)
+    if ok:
+        _TASK_CACHE = (time.time(), False)
     log(f"删除计划任务 {TASK_NAME}：{'成功' if ok else msg}")
     return ok
 
@@ -548,6 +689,45 @@ class Engine:
         self.orphans = {}            # exe/uwp:xxx -> {exe,title,path,ts,count}
         self.orphans_lock = threading.Lock()
         self._move_fail = {}         # hwnd -> (ts, 错误码)，压住重复日志
+        # 设置页的独立浏览器 profile：按命令行整体豁免其全部窗口。
+        # 不靠「抓第一个新窗口」的竞态，避免 profile 初始化晚弹出的第二个页面被拽到主屏。
+        self.settings_marker = "--user-data-dir=" + os.path.join(
+            DATA_DIR, "browser").lower().replace("/", "\\")
+        self._settings_pids = set()
+        self._missing_mon = {}       # target -> 上次提示时间（找不到目标屏时只记一次）
+        self._apps_cache = None
+        self._apps_ts = 0.0
+        self._apps_lock = threading.Lock()
+
+    def is_settings_proc(self, pid):
+        """该进程是否为 AutoPlace 设置页的独立浏览器 profile。"""
+        if not pid:
+            return False
+        if pid in self._settings_pids:
+            return True
+        try:
+            # 去掉引号：带空格的用户名会让命令行变成 --user-data-dir="C:\..."
+            cl = (winapi.process_cmdline(pid) or "").lower().replace("/", "\\").replace('"', "")
+        except Exception:
+            return False
+        if self.settings_marker in cl:
+            self._settings_pids.add(pid)
+            return True
+        return False
+
+    def _prune_settings_pids(self):
+        """设置页对应的浏览器进程已退出或被系统复用 PID 时清掉缓存。"""
+        if not self._settings_pids:
+            return
+        keep = set()
+        for pid in list(self._settings_pids):
+            try:
+                cl = (winapi.process_cmdline(pid) or "").lower().replace("/", "\\").replace('"', "")
+            except Exception:
+                cl = ""
+            if self.settings_marker in cl:
+                keep.add(pid)
+        self._settings_pids = keep
 
     # ---------------- 显示器缓存（1 秒）
 
@@ -557,6 +737,41 @@ class Engine:
             self.monitors = winapi.list_monitors()
             self.monitors_ts = now
         return self.monitors
+
+    # ---------------- 屏幕命名（按 Windows 位置自动命名，用户可改别名）
+    def auto_monitor_names(self):
+        """按主屏相对位置生成默认名；与分辨率、排列顺序无关。"""
+        mons = self.get_monitors()
+        prim = next((m for m in mons if m["primary"]), mons[0] if mons else None)
+        out, counts = {}, {}
+        for m in mons:
+            if prim and m["device"] == prim["device"]:
+                name = "主屏"
+            elif prim:
+                px1, py1, px2, py2 = prim["rect"]
+                x1, y1, x2, y2 = m["rect"]
+                if y1 >= py2 - 20:
+                    side = "下屏"
+                elif y2 <= py1 + 20:
+                    side = "上屏"
+                elif x1 >= px2 - 20:
+                    side = "右屏"
+                elif x2 <= px1 + 20:
+                    side = "左屏"
+                else:
+                    side = "屏幕"
+                counts[side] = counts.get(side, 0) + 1
+                name = side if counts[side] == 1 else f"{side}{counts[side]}"
+            else:
+                name = f"屏幕{m['index']}"
+            out[m["device"]] = name
+        return out
+
+    def monitor_name(self, device):
+        custom = (self.cfg.get("monitor_names") or {}).get(device)
+        if custom and str(custom).strip():
+            return str(custom).strip()
+        return self.auto_monitor_names().get(device, device)
 
     # ---------------- 用户意图持久化（exe + 标题，不依赖 hwnd）
 
@@ -609,15 +824,7 @@ class Engine:
 
     @staticmethod
     def valid_target(target):
-        if target in ("primary", "secondary", "none", "left", "right", "top", "bottom"):
-            return True
-        if isinstance(target, str):
-            t = target.strip().lower()
-            if t.startswith("monitor:") and t[8:].isdigit():
-                return True
-            if t.startswith("device:"):
-                return True
-        return False
+        return _valid_target(target)
 
     def pick_monitor(self, target):
         mons = self.get_monitors()
@@ -707,6 +914,10 @@ class Engine:
         # 只保留仍存在的窗口：既防集合无限增长，也避免 hwnd 复用导致串味
         self.seen &= alive
         self.user_moved &= alive
+        alive_hwnds = {h for h, _ in alive}
+        self.ignore_hwnds &= alive_hwnds
+        self.recent = {h: ts for h, ts in self.recent.items() if h in alive_hwnds}
+        self._prune_settings_pids()
         for k in [k for k in self.last_rect if k not in alive]:
             self.last_rect.pop(k, None)
         if moved:
@@ -813,10 +1024,15 @@ class Engine:
             user32 = winapi.user32
             if not user32.IsWindowVisible(hwnd):
                 return
+            # 最小化窗口不碰（还原后等下一次巡检或事件再处理，避免把用户最小化的窗口弹出来）
+            if user32.IsIconic(hwnd):
+                return
             if user32.GetWindow(hwnd, winapi.GW_OWNER):
                 return
-            if user32.GetWindowTextLengthW(hwnd) <= 0:
-                return
+            # 无标题窗口不直接丢弃：Electron/WPF 等程序常先显示空白窗、稍后才设标题。
+            # 只要命中不依赖标题的明确规则，就提前定位；只走默认兜底的仍等标题出现，
+            # 避免误挪 splash / 临时无标题弹窗。
+            title_empty = user32.GetWindowTextLengthW(hwnd) <= 0
             ex = user32.GetWindowLongW(hwnd, winapi.GWL_EXSTYLE)
             if ex & winapi.WS_EX_TOOLWINDOW and not (ex & winapi.WS_EX_APPWINDOW):
                 return
@@ -832,6 +1048,9 @@ class Engine:
             path = winapi.process_path(pid.value)
             exe = (path.rsplit("\\", 1)[-1] or "").lower()
             if not exe:
+                return
+            # 只有浏览器进程才可能是设置页；其它 exe 省掉一次读命令行的系统调用
+            if exe in BROWSER_EXES and self.is_settings_proc(pid.value):
                 return
             # 提权窗口移动必然失败：30 分钟内按 exe 静默跳过，不刷日志也不反复调 API
             bad = self.unmovable_exes.get(exe)
@@ -911,6 +1130,9 @@ class Engine:
                 rule = cand
                 break
             rule = {k.lower(): v for k, v in rule.items()}
+            # 无标题时只有明确规则命中才提前定位；带 title 条件的规则不会进入 rule
+            if title_empty and not rule:
+                return
             target = rule.get("target") or self.cfg.get("default_target", "none")
             if not self.valid_target(target):
                 return
@@ -925,12 +1147,14 @@ class Engine:
 
             # 去抖只为压住事件风暴（拖窗口、切标签会连发事件），
             # 200ms 人眼无感，不会挡「关掉后在 2 秒内重开」这种场景。
+            # 无标题的提前定位不占去抖窗口，否则随后的 NAMECHANGE 会被挡掉。
             now = time.time()
             if attempt == 0:
                 last = self.recent.get(hwnd, 0)
                 if now - last < 0.2:
                     return
-                self.recent[hwnd] = now
+                if not title_empty:
+                    self.recent[hwnd] = now
 
             mon = self.pick_monitor(target)
             if not mon:
@@ -939,6 +1163,8 @@ class Engine:
                 if target == "secondary" and attempt >= -2 \
                         and len(self.get_monitors(force=True)) < 2:
                     self.q.put((hwnd, attempt - 1, 1.5))
+                else:
+                    self._log_missing_monitor(target)
                 return
 
             maximize = rule.get("maximize")
@@ -996,12 +1222,26 @@ class Engine:
             if rect:
                 self.last_rect[key] = rect
 
-            # 首次定位后补两次纠偏，应付"软件自己抢回位置"
-            if attempt == 0:
-                for i, ms in enumerate(self.cfg.get("recheck_ms", [300, 900]), start=1):
+            # 首次定位（真的移动过）后补两次纠偏，应付"软件自己抢回位置"。
+            # 已经就位的窗口（含 60 秒巡检复查）不再排纠偏，省掉大量无谓复查。
+            if attempt == 0 and self._last_moved:
+                for i, ms in enumerate(self.cfg.get("recheck_ms") or [], start=1):
                     self.q.put((hwnd, i, ms / 1000.0))
         except Exception as e:
             log(f"定位失败：{e!r}")
+
+    def _log_missing_monitor(self, target):
+        """目标屏找不到时记一条日志（同一目标 10 分钟内只记一次）。
+
+        显示器换接口/重编号后 `device:\\\\.\\DISPLAYn` 规则可能失效，以前完全静默。
+        """
+        now = time.time()
+        if now - self._missing_mon.get(target, 0) < 600:
+            return
+        self._missing_mon[target] = now
+        mons = self.get_monitors(force=True)
+        avail = "、".join(self.monitor_name(m["device"]) + f"({m['device']})" for m in mons) or "无"
+        log(f"目标屏幕不存在：{target}（当前可用：{avail}）")
 
     # ---------------- 未匹配窗口 / 移动失败记录
 
@@ -1077,11 +1317,29 @@ class Engine:
 
     # ---------------- 状态与配置（给界面用）
 
+    APPS_TTL = 30
+
+    def apps(self, force=False):
+        """扫描结果缓存：设置页每 6 秒轮询 state，不该每次都全量扫开始菜单/注册表/AppsFolder。"""
+        now = time.time()
+        with self._apps_lock:
+            if force or self._apps_cache is None or now - self._apps_ts > self.APPS_TTL:
+                self._apps_cache = scanner.scan_all()
+                self._apps_ts = now
+            return self._apps_cache
+
     def state(self):
         ignore = {e.lower() for e in self.cfg.get("ignore_exe", [])}
-        apps = [a for a in scanner.scan_all() if a["exe"].lower() not in ignore]
+        # 不在后端按 hidden_exe 过滤：设置页靠全量列表找回隐藏项
+        apps = [a for a in self.apps() if a["exe"].lower() not in ignore]
+        auto_names = self.auto_monitor_names()
+        custom_names = self.cfg.get("monitor_names") or {}
+        monitors = []
+        for m in scanner.monitor_summary():
+            m["name"] = custom_names.get(m["device"]) or auto_names.get(m["device"], m["label"])
+            monitors.append(m)
         return {
-            "monitors": scanner.monitor_summary(),
+            "monitors": monitors,
             "apps": apps,
             "config": self.cfg,
             "orphans": self.orphan_list(),
@@ -1089,39 +1347,53 @@ class Engine:
         }
 
     def apply(self, data):
+        """校验并保存配置；写盘成功后才替换运行中的配置，失败时内存/磁盘保持旧值。"""
         if not isinstance(data, dict):
             return False
-        cfg = self.cfg
+        cfg = copy.deepcopy(self.cfg)
         if "enabled" in data:
             cfg["enabled"] = bool(data["enabled"])
-        if "default_target" in data and self.valid_target(data["default_target"]):
-            cfg["default_target"] = data["default_target"]
+        if "default_target" in data and _valid_target(data["default_target"]):
+            cfg["default_target"] = str(data["default_target"]).strip().lower()
         if "default_maximize" in data:
             cfg["default_maximize"] = bool(data["default_maximize"])
         if isinstance(data.get("ignore_titles"), list):
             cfg["ignore_titles"] = [str(x) for x in data["ignore_titles"] if x]
         if isinstance(data.get("ignore_cmdlines"), list):
             cfg["ignore_cmdlines"] = [str(x) for x in data["ignore_cmdlines"] if x]
+        if isinstance(data.get("hidden_exe"), list):
+            cfg["hidden_exe"] = [str(x).lower() for x in data["hidden_exe"] if x]
+        if isinstance(data.get("monitor_names"), dict):
+            cfg["monitor_names"] = {
+                str(a): str(b).strip() for a, b in data["monitor_names"].items()
+                if a and str(b).strip()
+            }
         if isinstance(data.get("sweep_pullback"), bool):
             cfg["sweep_pullback"] = data["sweep_pullback"]
-        if isinstance(data.get("small_window_ratio"), (int, float)):
-            cfg["small_window_ratio"] = max(0.0, min(1.0, float(data["small_window_ratio"])))
+        ratio = data.get("small_window_ratio")
+        if isinstance(ratio, (int, float)) and not isinstance(ratio, bool):
+            cfg["small_window_ratio"] = max(0.0, min(1.0, float(ratio)))
         if isinstance(data.get("small_window_size"), list) and len(data["small_window_size"]) == 2:
             try:
                 cfg["small_window_size"] = [max(100, int(data["small_window_size"][0])),
                                             max(100, int(data["small_window_size"][1]))]
             except (TypeError, ValueError):
                 pass
+        if "recheck_ms" in data:
+            cfg["recheck_ms"] = _normalize_recheck(data["recheck_ms"])
         if isinstance(data.get("rules"), dict):
-            cfg["rules"] = data["rules"]
+            cfg["rules"] = _normalize_rules(data["rules"])
             log(f"规则已更新：{len(cfg['rules'])} 项")
-        ok = save_config(cfg)
-        if ok:
-            # 保存后立刻重排一次现存窗口，并清掉提权/去抖缓存
-            self.unmovable_exes.clear()
-            self.recent.clear()
-            self.q.put(("__sweep__", 0, 0.0))
-        return ok
+        if not save_config(cfg):
+            return False
+        # 写盘成功才替换：worker / state 读到的是完整的一版
+        self.cfg = cfg
+        # 保存后立刻重排一次现存窗口，并清掉提权/去抖缓存
+        self.unmovable_exes.clear()
+        self.recent.clear()
+        self._missing_mon.clear()
+        self.q.put(("__sweep__", 0, 0.0))
+        return True
 
 
 # ---------------------------------------------------------------- 程序主体
@@ -1132,12 +1404,14 @@ class App:
         self.server = webui.SettingsServer(
             get_state=self.engine.state,
             apply_config=self.engine.apply,
-            rescan=lambda: scanner.scan_all(),
+            rescan=lambda: self.engine.apps(force=True),
         )
         self.tray = winapi.Tray("AutoPlace 运行中", self.on_command)
         self.hook = winapi.ShowHook(self.engine.on_show)
         self.move_hook = winapi.UserMoveHook(self.engine.on_user_move)
         self._settings_hwnds = set()
+        self._settings_lock = threading.Lock()
+        self._settings_launching = False   # 正在启动设置页（连点只认一次，慢机也不双开）
         self._hb_stop = threading.Event()
         if not self.tray.icon_ok:
             event("托盘图标注册失败（err=%s），只能靠开机自启再加一次" % self.tray.icon_err)
@@ -1293,6 +1567,42 @@ class App:
     # ---------------- 打开设置界面
 
     def open_settings(self):
+        with self._settings_lock:
+            self._open_settings_locked()
+
+    def _open_settings_locked(self):
+        # 已有设置页窗口则直接复用：点 100 次也只保留一个窗口，不重复 Popen
+        wins = winapi.list_windows()
+        self._settings_hwnds &= {int(x["hwnd"]) for x in wins}
+        mons = self.engine.get_monitors(force=True)
+        mon = self.engine.pick_monitor("secondary") or (mons[0] if mons else None)
+        found = [int(x["hwnd"]) for x in wins if self.engine.is_settings_proc(x["pid"])]
+        if found:
+            # 历史遗留多个窗口时收敛到 1 个
+            for extra in found[1:]:
+                try:
+                    winapi.user32.PostMessageW(extra, 0x0010, 0, 0)   # WM_CLOSE
+                except Exception:
+                    pass
+            hwnd = found[0]
+            self._settings_hwnds.add(hwnd)
+            self.engine.ignore_hwnds.add(hwnd)
+            if mon:
+                # 直接最大化到副屏工作区（视觉上铺满整屏），而不是普通尺寸恰好贴边
+                winapi.move_to_workarea(hwnd, mon["work"], True)
+            else:
+                winapi.user32.ShowWindow(hwnd, 9)   # SW_RESTORE
+            try:
+                winapi.user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            self._settings_launching = False
+            return
+
+        # 上一次启动的窗口还没出来：直接忽略这次点击，等它冒出来
+        if self._settings_launching:
+            return
+
         try:
             self.server.start()
         except Exception as e:
@@ -1305,16 +1615,42 @@ class App:
             log("未找到 Edge/Chrome，请手动打开 " + url)
             return
 
-        mons = self.engine.get_monitors(force=True)
-        mon = self.engine.pick_monitor("secondary") or (mons[0] if mons else None)
         l, t, r, b = mon["work"] if mon else (0, 0, 1200, 800)
         w, h = r - l, b - t
 
         before = {w["hwnd"] for w in winapi.list_windows()
                   if w["exe"].lower() == os.path.basename(browser).lower()}
         profile_dir = os.path.join(DATA_DIR, "browser")   # 放 LOCALAPPDATA，别脏化项目目录
+        # 关闭会话恢复：否则 profile 初始化时可能额外弹一个恢复页，
+        # 看起来像「主屏一个页面、副屏一个页面」。
+        settings_alive = any(self.engine.is_settings_proc(w["pid"])
+                             for w in winapi.list_windows())
+        if not settings_alive:
+            try:
+                default_dir = os.path.join(profile_dir, "Default")
+                os.makedirs(default_dir, exist_ok=True)
+                pref_file = os.path.join(default_dir, "Preferences")
+                prefs = {}
+                if os.path.exists(pref_file):
+                    try:
+                        with open(pref_file, encoding="utf-8") as f:
+                            prefs = json.load(f)
+                    except Exception:
+                        prefs = {}
+                prefs.setdefault("session", {})["restore_on_startup"] = 5
+                prefs.setdefault("profile", {}).update({
+                    "exit_type": "Normal", "exited_cleanly": True})
+                with open(pref_file, "w", encoding="utf-8") as f:
+                    json.dump(prefs, f, ensure_ascii=False)
+                sessions = os.path.join(default_dir, "Sessions")
+                if os.path.isdir(sessions):
+                    import shutil
+                    shutil.rmtree(sessions, ignore_errors=True)
+            except Exception as e:
+                log(f"清理设置页会话状态失败：{e!r}")
+        work = mon["work"] if mon else None
+        self._settings_launching = True
         try:
-            os.makedirs(profile_dir, exist_ok=True)
             subprocess.Popen([
                 browser,
                 f"--app={url}",
@@ -1323,30 +1659,42 @@ class App:
                 f"--window-size={w},{h}",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--disable-session-crashed-bubble",
                 "--disable-sync",
                 "--disable-features=Translate,msSyncPromo,SigninPromo",
                 "--disable-background-networking",
             ], cwd=BASE)
         except Exception as e:
+            self._settings_launching = False
             log(f"打开浏览器失败：{e!r}")
             return
 
         # 现有浏览器进程开着、或 profile 首次初始化时，命令行位置参数可能失效，
-        # 这里兜底定位 + 豁免。首次初始化 profile 可能十多秒才出窗口，给足 20 秒。
+        # 首次初始化 profile 可能十多秒才出窗口，给足 20 秒。
+        # 只认带独立 profile 标记的窗口，不抢同时新开的普通浏览器窗口。
         def place():
-            for _ in range(200):
-                time.sleep(0.1)
-                now = winapi.list_windows()
-                news = [x for x in now
-                        if x["exe"].lower() == os.path.basename(browser).lower()
-                        and x["hwnd"] not in before
-                        and x["hwnd"] not in self._settings_hwnds]
-                if news:
-                    for x in news:
+            try:
+                for _ in range(200):
+                    time.sleep(0.1)
+                    for x in winapi.list_windows():
+                        if x["exe"].lower() != os.path.basename(browser).lower():
+                            continue
+                        if x["hwnd"] in before or x["hwnd"] in self._settings_hwnds:
+                            continue
+                        if not self.engine.is_settings_proc(x["pid"]):
+                            continue
                         self._settings_hwnds.add(x["hwnd"])
                         self.engine.ignore_hwnds.add(x["hwnd"])
-                        winapi.move_to_workarea(x["hwnd"], mon["work"], False)
-                    return
+                        self._settings_launching = False
+                        if work:
+                            winapi.move_to_workarea(x["hwnd"], work, True)
+                        try:
+                            # 只是抢一次前台焦点，不置顶；避免被其他最大化窗口盖住
+                            winapi.user32.SetForegroundWindow(x["hwnd"])
+                        except Exception:
+                            pass
+            finally:
+                self._settings_launching = False
         threading.Thread(target=place, daemon=True).start()
 
     # ---------------- 生命周期
@@ -1408,6 +1756,14 @@ def _install_crash_hook():
         if old is not None:
             old(t, v, tb)
     sys.excepthook = hook
+
+    def thread_hook(args):
+        try:
+            name = getattr(getattr(args, "thread", None), "name", "?")
+            event(f"线程崩溃 {name}：{args.exc_value!r}")
+        except Exception:
+            pass
+    threading.excepthook = thread_hook
 
 
 _standby_mutex = None

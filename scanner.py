@@ -115,13 +115,25 @@ SKIP_WORDS = (
     "runtime", "运行库", "redistributable", "prerequisites", "prerequisite",
     "installer", "安装程序", "sdk", ".net", "visual c++", "chipset",
     "驱动", "driver", "update", "更新程序",
+    # 后台服务 / 辅助组件 / 系统壳：几乎不会有用户想摆位置的窗口
+    "service", "后台服务", "daemon", "crash handler", "crashhandler",
+    "telemetry", "诊断", "diagnostic", "组件", "component", "broker",
+    "sandbox", "webview", "codec", "编码器", "字体", "font",
+    "补丁", "patch", "hotfix", "toolbar", "插件", "add-on", "addon",
+    "antimalware", "defender", "资源包", "resource pack",
 )
 
-# 安装包 / 运行库 / 卸载器的可执行文件名特征
+# 安装包 / 运行库 / 卸载器 / 后台进程的可执行文件名特征
 SKIP_EXE_WORDS = (
     "setup", "install", "inststub", "redist", "prereq", "uninst",
     "updater", "update", "vcredist", "vc_redist", "wusa", "msiexec",
+    "svc", "service", "daemon", "crash", "telemetry", "broker",
+    "sandbox", "helper", "patch", "hotfix", "regsvr", "unpack",
+    "diagnostic",
 )
+
+# 注册表里标志为「系统组件 / 补丁 / 子安装项」的键，没有独立可启动窗口
+UNINSTALL_SKIP_FLAGS = ("SystemComponent", "NoDisplay")
 
 
 _re_exe_u16 = re.compile(rb"(?:[A-Za-z]:\\|\\\\[^\x00]{1,40}\\)(?:[^\x00]{1,240}?)\.(?:exe|EXE)")
@@ -276,6 +288,8 @@ def from_running_windows():
     for w in winapi.list_windows(exclude_pids=[os.getpid()]):
         if not w["exe"] or not w["path"]:
             continue
+        if _should_skip_path(w["path"]):
+            continue
         out.append({
             "exe": w["exe"].lower(),
             "name": _pretty_from_exe(w["exe"]),
@@ -336,6 +350,17 @@ def from_uninstall_registry():
                 i += 1
                 try:
                     with winreg.OpenKey(root, name) as k:
+                        # 系统组件 / 补丁 / 子安装项没有独立可启动窗口
+                        skip_entry = False
+                        for flag in UNINSTALL_SKIP_FLAGS:
+                            try:
+                                if winreg.QueryValueEx(k, flag)[0] == 1:
+                                    skip_entry = True
+                                    break
+                            except OSError:
+                                pass
+                        if skip_entry:
+                            continue
                         try:
                             display = winreg.QueryValueEx(k, "DisplayName")[0]
                         except OSError:
@@ -488,7 +513,8 @@ def _should_skip_path(path):
     base = low.rsplit("\\", 1)[-1]
     if base.endswith(("rundll32.exe", "msiexec.exe", "cmd.exe", "powershell.exe",
                       "conhost.exe", "wscript.exe", "cscript.exe", "python.exe",
-                      "pythonw.exe", "java.exe", "javaw.exe", "explorer.exe")):
+                      "pythonw.exe", "java.exe", "javaw.exe", "explorer.exe",
+                      "git-bash.exe", "bash.exe", "wsl.exe", "pwsh.exe")):
         return True
     stem = base.rsplit(".", 1)[0]
     if any(w in stem for w in SKIP_EXE_WORDS):
@@ -539,7 +565,11 @@ def scan_all():
 
 
 def monitor_summary():
-    """给界面用的显示器描述，全部取自实时 API。"""
+    """给界面用的显示器描述，全部取自实时 API。
+
+    width/height 是屏幕真实分辨率（rcMonitor），不是扣掉任务栏的工作区。
+    work_width/work_height 单独给出，设置页铺满用的是工作区。
+    """
     out = []
     for m in winapi.list_monitors():
         out.append({
@@ -547,6 +577,8 @@ def monitor_summary():
             "primary": m["primary"],
             "width": m["w"],
             "height": m["h"],
+            "work_width": m["ww"],
+            "work_height": m["wh"],
             "device": m["device"],
             "label": f"{'主屏' if m['primary'] else '副屏'} {m['w']}×{m['h']}",
         })

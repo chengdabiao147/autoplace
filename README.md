@@ -4,6 +4,8 @@
 
 Windows 10/11 · 纯 Python 标准库 · 零第三方依赖 · MIT
 
+**语言**：[中文](#autoplace) · [English](#english)
+
 > **第一次用？先看 [使用手册](docs/使用手册.md)。**
 > README 是给开发者和查细节的人看的；手册从"我想解决什么问题"讲到怎么配、出问题怎么查、怎么卸干净，还给了三套可以直接照抄的配置。
 
@@ -19,12 +21,15 @@ Windows 10/11 · 纯 Python 标准库 · 零第三方依赖 · MIT
 - **登录后才出主界面的软件**：识别「用户亲手拖动」和「软件自己改位置」，登录框变主界面时会重新铺一次
 - **支持 UWP / 商店应用**：按窗口 AUMID 匹配，计算器、系统设置这类也能指定屏幕
 - **认得出壳进程**：WeGame 的窗口其实属于 `browser.exe`，百度网盘属于 `BaiduNetdiskUnite.exe`。按父进程链回溯，配启动器的名字也能命中
-- **「没配规则的程序」一目了然**：设置页列出最近打开、但没有任何规则命中的窗口进程，点一下「→ 副屏」就把真实的 exe 写进规则
+- **「没配规则的程序」一目了然**：设置页右栏「未配置程序」列出扫描结果和最近打开却没命中规则的真实窗口进程；选好目标屏，保存后自动进入左栏（不会先把未配置项混进配置列）
 - **自动最大化**：可让目标窗口直接铺满目标屏
-- **扫描本机应用**：四个来源合并（运行中 / 开始菜单 / 卸载注册表 / 系统「所有应用」列表），界面里下拉选屏幕即可
+- **扫描本机应用**：四个来源合并（运行中 / 开始菜单 / 卸载注册表 / 系统「所有应用」列表），结果缓存 30 秒，界面里下拉选屏幕即可
+- **双栏设置页**：左栏「已配置规则」、右栏「未配置程序」，右栏选屏保存即生效；界面跟随系统深浅色（浅色为 Win11 风格）；重复点击只出现一个设置窗口
+- **屏幕命名**：按 Windows 显示器设备名（`\\.\DISPLAY1/2…`）绑定别名，规则与分辨率、排列顺序解耦；顶部显示的是真实物理分辨率（如 1680×1050），设置窗口最大化铺满目标屏工作区
 - **开机补扫**：启动后先处理所有已存在的窗口，比本工具启动更早的自启程序也能归位
 - **定时巡检**：每 60 秒复查一遍，已经被你拖走的窗口不会被拽回来；手动位置记忆落盘，重启后仍生效。可关掉巡检纠偏，只管新出现的窗口
-- **自动纠偏**：部分软件会抢回自己的记忆位置，工具在 300ms / 900ms 后各校正一次
+- **自动纠偏**：部分软件会抢回自己的记忆位置，真正移动窗口后在 120ms / 900ms 各校正一次（已就位的窗口不重复复查）
+- **边界健壮**：规则键/条件字段大小写自动归一；配置校验类型、事务式保存（写盘失败不改内存），自动保留 `config.json.bak`；目标显示器不存在时写日志而不是静默失效；最小化窗口不触碰
 - **常驻托盘**：不占任务栏，右键图标开关、改设置、看日志、退出
 - **双进程互监**：活跃进程旁边常驻一个值守进程，活跃进程崩溃或被任务管理器结束，值守在 15 秒内**原位接管**（自己变成活跃进程，不依赖再开新进程）
 - **分辨率全动态读取**：不写死任何屏幕尺寸，换显示器不用改配置
@@ -144,10 +149,12 @@ py -3 tools/test_batch.py --only 记事本 Edge    # 名字或路径里含关键
   "ignore_exe": ["applicationframehost.exe", "textinputhost.exe"],
   "ignore_titles": [],
   "ignore_cmdlines": [],
+  "hidden_exe": [],
+  "monitor_names": { "\\\\.\\DISPLAY1": "主屏", "\\\\.\\DISPLAY2": "下屏" },
   "sweep_pullback": true,
   "small_window_ratio": 0.25,
   "small_window_size": [520, 400],
-  "recheck_ms": [300, 900],
+  "recheck_ms": [120, 900],
   "autostart": true
 }
 ```
@@ -156,7 +163,7 @@ py -3 tools/test_batch.py --only 记事本 Edge    # 名字或路径里含关键
 |---|---|
 | `default_target` | 名单外程序的去处：`primary` / `secondary` / `none` / `left` / `right` / `top` / `bottom` / `monitor:N` / `device:\\.\DISPLAY2` |
 | `default_maximize` | 默认是否最大化 |
-| `rules` | 按 exe 文件名匹配（小写）。`target` 同上；`maximize` 可单独覆盖 |
+| `rules` | 按 exe 文件名匹配（不区分大小写，载入时统一成小写）。`target` 同上；`maximize` 可单独覆盖 |
 | `rules[].title` | 可选，窗口标题包含这段文字才应用该条规则（不区分大小写） |
 | `rules[].cmdline` | 可选，进程命令行包含这段文字才命中（用于区分同一 exe 的不同 profile / 启动参数） |
 | `rules[].path` | 可选，exe 完整路径包含这段文字才命中 |
@@ -165,11 +172,15 @@ py -3 tools/test_batch.py --only 记事本 Edge    # 名字或路径里含关键
 | `uwp:<AUMID>` | UWP / 商店应用的规则键。**不用手抄**：设置页里这些应用会以 `UWP ·` 标记直接列出，下拉选屏幕即可 |
 | `ignore_exe` | 永不处理这些进程的窗口 |
 | `ignore_titles` / `ignore_cmdlines` | 标题或命令行命中即完全不接管（适合避开别的窗口工具管理的窗口） |
+| `hidden_exe` | 设置页里隐藏的扫描项（仅影响列表显示，不在 `apps` 外过滤；可在高级里恢复） |
+| `monitor_names` | 显示器设备名 → 自定义别名（设置页「命名屏幕」写入） |
 | `sweep_pullback` | 巡检是否把被外部工具移走的窗口拉回；`false` = 只管新窗口 |
 | `small_window_ratio` / `small_window_size` | 小窗判定阈值：面积占比低于 `small_window_ratio`，或宽、高均低于 `small_window_size` 时按小窗处理（只挪位置不撑满）；规则可用 `small_window` 显式覆盖 |
-| `recheck_ms` | 定位后补校正的时间点（毫秒），用来对付软件自己抢回位置 |
+| `recheck_ms` | 移动后补校正的两个时间点（默认 `[120, 900]` 毫秒，必须升序）；已就位的窗口不再复查 |
 
-主屏/副屏按**系统设置里的主显示器**自动判定，不需要填坐标。
+配置写入是事务式的：`apply()` 校验类型并写临时文件，成功才原子替换并更新运行配置，失败保持内存/磁盘旧值；覆盖前自动保留 `config.json.bak`，`config.json` 损坏或类型不合法时启动会自动尝试 `.bak` 并逐字段回落默认值。
+
+主屏/副屏按**系统设置里的主显示器**自动判定，不需要填坐标；设置页顶部显示的真实分辨率取自 `rcMonitor`（物理像素），最大化使用工作区。
 
 ### 登录后才出主界面的软件
 
@@ -223,7 +234,7 @@ SetWinEventHook(EVENT_OBJECT_NAMECHANGE)  监听标题变化（兜住先显示�
         ↓
 SetWindowPos 到目标屏工作区 + 按需最大化
         ↓
-300ms / 900ms 后各复查一次，位置不对就再校正
+120ms / 900ms 后各复查一次（仅在实际移动过窗口后），位置不对就再校正
 ```
 
 在此之上还有两道兜底：
@@ -237,7 +248,7 @@ SetWindowPos 到目标屏工作区 + 按需最大化
 
 副屏在开机早期可能还没被系统枚举到，这时不会直接丢弃窗口，而是 1.5 秒后重试，最多 3 次。
 
-设置页是本地 `http.server` + 单页 HTML，只监听 `127.0.0.1` 的随机端口，用独立的 Edge/Chrome profile（放在 `%LOCALAPPDATA%\AutoPlace\browser`）以应用模式打开，不污染你的浏览器。每次打开都会生成随机访问令牌，只放行带令牌的请求；全程无外部网络请求。
+设置页是本地 `http.server` + 单页 HTML，只监听 `127.0.0.1` 的随机端口，用独立的 Edge/Chrome profile（放在 `%LOCALAPPDATA%\AutoPlace\browser`）以应用模式打开，不污染你的浏览器，并最大化在副屏工作区。每次打开都会生成随机访问令牌，只放行带令牌的请求；全程无外部网络请求。设置页同时只保留一个窗口：再次点击托盘「设置…」会复用并置前已有窗口；启动中的连点被忽略，慢机也不会双开。设置页刷新程序列表走 30 秒缓存，只有 `/api/rescan` 才重新全量扫描；目标显示器找不到时 `events.log` 会记 `目标屏幕不存在：…`，不再静默失效。
 
 ## 已知限制
 
@@ -261,7 +272,7 @@ SetWindowPos 到目标屏工作区 + 按需最大化
 需要 Edge 或 Chrome。程序会依次查 Program Files、`%LOCALAPPDATA%` 下的用户级安装、注册表 `App Paths`，都找不到就在终端里打印 `http://127.0.0.1:<端口>/`，手动用任何浏览器打开即可。
 
 **换了显示器，规则要重配吗？**
-不用。屏幕尺寸全部运行时读取，`primary` / `secondary` 也是按系统主显示器动态判定的。
+不用。屏幕尺寸全部运行时读取，`primary` / `secondary` 也是按系统主显示器动态判定的。但按 `device:\\.\DISPLAYn` 绑定的规则依赖 Windows 设备编号：换接口/拆屏后编号可能变化，此时 `events.log` 会记一条 `目标屏幕不存在：…`，打开设置页重新选（或用「命名屏幕」按设备名确认）即可。
 
 **为什么点「保存并应用」后没反应？**
 保存后会立即重排一次现存窗口。若这个窗口是你亲手拖过的，它的位置会被尊重（记忆存放在 `user_moved.json`，重启后仍生效）；想让它重新按规则归位，用托盘「清除手动位置记忆」。
@@ -297,6 +308,108 @@ Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name Aut
 ```
 
 没有输出就说明清掉了。
+
+## English
+
+AutoPlace pins each program's windows to a chosen monitor on multi-monitor Windows 10/11 setups. Pure Python standard library — zero third-party dependencies, no network access, MIT licensed. The detailed manual is in Chinese; this section covers everything needed to use and configure it. ([中文说明](#autoplace))
+
+### Features
+
+- **Place on show**: hooks `EVENT_OBJECT_SHOW` and `EVENT_OBJECT_NAMECHANGE`, placing windows as soon as they appear (typically within 0.4 s).
+- **Per-program rules**: `weixin.exe → primary`, `msedge.exe → secondary`; optional `title` / `cmdline` / `path` conditions split instances of the same exe (e.g. by Edge profile); `uwp:<AUMID>` covers Store apps; rules can be a list of condition-ordered rules.
+- **Named monitors**: top-of-page shows **physical resolutions** (e.g. `1680×1050`); name monitors by Windows device (`\\.\DISPLAY1`, `\\.\DISPLAY2`, …); targets support `primary` / `secondary` / `none` / `left` / `right` / `top` / `bottom` / `monitor:N` / `device:\\.\DISPLAYn`.
+- **Two-column settings UI**: left = configured rules, right = unconfigured programs (scanned from running windows, Start Menu shortcuts, Uninstall registry, and `shell:AppsFolder`). Pick a target on the right and save — it moves to the left and applies instantly. Follows system light/dark theme; only one settings window ever opens.
+- **Coexistence with other window tools**: `ignore_titles`, `ignore_cmdlines`, and `sweep_pullback: false` (watchdog only handles new windows).
+- **User intent wins**: windows dragged/resized by hand are remembered in `user_moved.json` (`exe|title`, 30 days, up to 200 entries) and never pulled back, even after restart. Clear from the tray menu.
+- **Login → main window**: if the same window grows by >25% on its own, it is laid out again; small dialogs (<25 % of work area, or both width and height below `small_window_size`) are moved without being maximized.
+- **Robustness**: rule keys/condition names are lower-cased on load/save; config is type-validated; saving is transactional (disk write succeeds before runtime config is swapped); previous config is kept as `config.json.bak` and auto-recovered if `config.json` is corrupted. Missing target monitors are logged (`目标屏幕不存在：…`) instead of silently ignored; minimized windows are never touched.
+- **Dual-process keepalive**: a standby process takes over in place within ~15 s if the active one dies; tray **Quit** writes `disabled.flag` so standby does not resurrect it.
+- **Tray menu**: Settings…, Reload config, Clear manual-position memory, View log, Enable auto-placement, Start at login, Restart as administrator (when not elevated), Quit.
+
+### Requirements
+
+| Item | Requirement |
+|---|---|
+| OS | Windows 10 / 11 (x64) |
+| Python | 3.9+ with `pythonw.exe` on `PATH` |
+| Monitors | At least two (single monitor works but has nowhere to move windows) |
+| Browser | Edge or Chrome for the settings page (Edge ships with Windows) |
+
+### Quick start
+
+```bat
+git clone https://github.com/chengdabiao147/autoplace.git
+cd autoplace
+pythonw autoplace.py
+```
+
+Or double-click `start.bat`. On first run nothing is moved: `default_target` starts as `none`; pick targets in the settings page and click **Save & apply** (保存并应用). Config and runtime files live in `%LOCALAPPDATA%\AutoPlace` (`config.json`, `user_moved.json`, `events.log`, `browser\`), so the program directory can be read-only (e.g. `C:\Program Files`).
+
+### Configuration (`%LOCALAPPDATA%\AutoPlace\config.json`)
+
+```json
+{
+  "enabled": true,
+  "default_target": "secondary",
+  "default_maximize": true,
+  "rules": {
+    "weixin.exe": { "target": "primary", "maximize": false },
+    "msedge.exe": [
+      { "cmdline": "--user-data-dir=...wb-panel", "target": "secondary", "maximize": false },
+      { "target": "primary" }
+    ],
+    "uwp:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App": { "target": "secondary" }
+  },
+  "ignore_exe": ["applicationframehost.exe", "textinputhost.exe"],
+  "ignore_titles": [],
+  "ignore_cmdlines": [],
+  "hidden_exe": [],
+  "monitor_names": { "\\\\.\\DISPLAY1": "Primary", "\\\\.\\DISPLAY2": "Side" },
+  "sweep_pullback": true,
+  "small_window_ratio": 0.25,
+  "small_window_size": [520, 400],
+  "recheck_ms": [120, 900],
+  "autostart": false
+}
+```
+
+- `recheck_ms`: two check timestamps (ms, ascending) applied only after a window was actually moved.
+- `small_window_ratio` / `small_window_size`: small-window thresholds; rules may override with `small_window: true/false`.
+- After hand-editing, use tray **Reload config** (重新载入配置); no restart needed. Save & apply works too.
+
+### Keepalive & data files
+
+| File | Purpose |
+|---|---|
+| `config.json` / `config.json.bak` | rules and settings / previous good copy |
+| `user_moved.json` | hand-moved windows to leave alone (exe + title) |
+| `autoplace.alive` / `main.pid` | active process heartbeat (10 s) and pid |
+| `watchdog.alive` / `watchdog.pid` | standby process heartbeat (15 s) and pid |
+| `disabled.flag` | present after tray Quit; standby will not relaunch |
+| `events.log` | startup / takeover / crash / move failures, rolls at 200 KB |
+| `browser\` | isolated Edge/Chrome profile for the settings page |
+
+The active lock is a named mutex; standby attempts to acquire it and take over when the active process is gone or its heartbeat is stale (>90 s). Autostart can be a HKCU `Run` entry (normal privileges) or a scheduled task at logon with highest privileges (needed to move elevated app windows); **Restart as administrator** from the tray sets up the task.
+
+### Known limitations
+
+- **Elevated programs** (games launchers, accelerators, anything run as administrator) cannot be moved from a normal-privilege process (UIPI / error 5). Launch AutoPlace as administrator, or use **Restart as administrator** in the tray. Failures are logged once per exe, then silenced for 30 minutes.
+- **Launcher/wrapper processes**: some apps' windows belong to a child exe (`WeGame → browser.exe`, `BaiduNetdisk → BaiduNetdiskUnite.exe`, `WPS → wps.exe`). Parent-chain lookup covers launchers that keep running; for detached launchers, use the right-hand "unconfigured" list to add the real exe.
+- **UWP apps** may need a maximize/restore cycle after being moved to re-layout internal content.
+- **Portable apps** with no shortcut and not running are not scanned; add their exe name to `rules` manually.
+- **Some apps fight back** and restore their remembered position; AutoPlace re-checks twice, but a few can still win.
+- **Monitor device renumbering** (e.g. changing ports) invalidates `device:\\.\DISPLAYn` targets; `events.log` reports `目标屏幕不存在`.
+
+### Uninstall
+
+1. Tray → **Quit** (退出) — kills both processes and prevents standby respawn.
+2. Tray → uncheck **Start at login** (开机自启), or run `pythonw autoplace.py --uninstall`.
+3. Delete the program directory.
+4. Delete `%LOCALAPPDATA%\AutoPlace` (config, logs, browser profile, ~60–90 MB):
+
+```powershell
+Remove-Item -Recurse -Force "$env:LOCALAPPDATA\AutoPlace"
+```
 
 ## License
 
