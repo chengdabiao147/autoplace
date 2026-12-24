@@ -77,6 +77,15 @@ CHAIN_SKIP = {
     "shellexperiencehost.exe", "runtimebroker.exe", "conhost.exe",
 }
 
+# 通用命令宿主 / 解释器：从它们启动的 GUI 子进程跟用户配的规则无关。
+# 祖先链匹配遇到它们就停止，避免给 cmd / powershell 配规则后误伤所有子进程。
+CHAIN_HOSTS = {
+    "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "wt.exe",
+    "openconsole.exe", "bash.exe", "wsl.exe", "wscript.exe", "cscript.exe",
+    "mshta.exe", "python.exe", "pythonw.exe", "node.exe", "java.exe", "javaw.exe",
+    "explorer.exe", "rundll32.exe",
+}
+
 # 这些进程的窗口不该被搬：系统壳、输入法候选框、UWP 容器
 DEFAULT_IGNORE = [
     "applicationframehost.exe",
@@ -765,6 +774,24 @@ def pick_monitor_from(mons, target):
     return None
 
 
+def match_ancestor_rule(rules, exe, ancestors):
+    """沿祖先进程链（由近到远）找配了规则的启动器，返回 (exe, 规则列表)。
+
+    遇到通用命令宿主/解释器（CHAIN_HOSTS）立即停止：从 cmd、powershell 等
+    启动的窗口跟祖先规则无关，继续往上找只会误伤。找不到返回 (None, [])。
+    """
+    for anc in ancestors:
+        anc = (anc or "").lower()
+        if anc in CHAIN_HOSTS:
+            break
+        if not anc or anc == exe or anc in CHAIN_SKIP:
+            continue
+        c = _rules_for(rules, anc)
+        if c:
+            return anc, c
+    return None, []
+
+
 def match_rule(candidates, title, path="", cmdline_getter=None):
     """从候选规则里取第一条命中标题/命令行/路径的规则，返回字段名小写化的副本。
 
@@ -1167,14 +1194,12 @@ class Engine:
                 if not candidates:
                     # 壳进程 + 启动器：窗口其实属于另一个 exe。
                     # WeGame 的窗口在 browser.exe、百度网盘在 BaiduNetdiskUnite.exe，
-                    # 用户配的却是启动器名。沿父进程链找配了规则的祖先。
-                    for anc in winapi.ancestor_exes(pid.value, 5):
-                        if anc == exe or anc in CHAIN_SKIP:
-                            continue
-                        c = _rules_for(rules, anc)
-                        if c:
-                            candidates, ident = c, anc
-                            break
+                    # 用户配的却是启动器名。沿父进程链找配了规则的祖先；
+                    # 遇到 cmd/powershell 等通用宿主即停止，避免误伤命令行启动的子进程。
+                    anc_exe, anc_rules = match_ancestor_rule(
+                        rules, exe, winapi.ancestor_exes(pid.value, 5))
+                    if anc_rules:
+                        candidates, ident = anc_rules, anc_exe
 
             tbuf = ctypes.create_unicode_buffer(512)
             user32.GetWindowTextW(hwnd, tbuf, 512)
@@ -1231,10 +1256,9 @@ class Engine:
 
             mon = self.pick_monitor(target)
             if not mon:
-                # 开机早期副屏可能还没被枚举到，别急着丢：1.5 秒后再试，最多 3 次。
-                # 用负 attempt 标记，与 0/1/2 的纠偏链路互不干扰。
-                if target == "secondary" and attempt >= -2 \
-                        and len(self.get_monitors(force=True)) < 2:
+                # 开机早期显示器可能还没枚举完（副屏、按设备名/编号指定的屏都可能缺席），
+                # 别急着丢：1.5 秒后再试，最多 3 次。用负 attempt 标记，与 0/1/2 的纠偏链路互不干扰。
+                if attempt >= -2:
                     self.q.put((hwnd, attempt - 1, 1.5))
                 else:
                     self._log_missing_monitor(target)

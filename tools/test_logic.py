@@ -192,6 +192,42 @@ class RuleMatchTest(unittest.TestCase):
                          "primary")
 
 
+class AncestorMatchTest(unittest.TestCase):
+    def test_launcher_ancestor_matched(self):
+        rules = {"wegame.exe": {"target": "secondary"}}
+        exe, cands = autoplace.match_ancestor_rule(
+            rules, "browser.exe", ["wegame.exe", "explorer.exe"])
+        self.assertEqual(exe, "wegame.exe")
+        self.assertEqual(cands, [{"target": "secondary"}])
+
+    def test_shell_host_stops_chain(self):
+        rules = {"cmd.exe": {"target": "secondary"},
+                 "powershell.exe": {"target": "primary"}}
+        for chain in (["cmd.exe", "explorer.exe"],
+                      ["powershell.exe", "windowsterminal.exe"]):
+            self.assertEqual(
+                autoplace.match_ancestor_rule(rules, "notepad.exe", chain), (None, []))
+
+    def test_stops_at_host_even_if_rule_above(self):
+        # 子进程 → cmd → 某个配了规则的启动器：不该继续往上命中
+        rules = {"someapp.exe": {"target": "secondary"}}
+        self.assertEqual(
+            autoplace.match_ancestor_rule(rules, "tool.exe", ["cmd.exe", "someapp.exe"]),
+            (None, []))
+
+    def test_skips_self_and_system_shells(self):
+        rules = {"svchost.exe": {"target": "primary"},
+                 "app.exe": {"target": "secondary"}}
+        exe, _ = autoplace.match_ancestor_rule(
+            rules, "app.exe", ["app.exe", "svchost.exe", "other.exe"])
+        self.assertIsNone(exe)
+
+    def test_no_rule_anywhere(self):
+        self.assertEqual(
+            autoplace.match_ancestor_rule({"a.exe": {"target": "primary"}}, "b.exe",
+                                          ["c.exe", "d.exe"]), (None, []))
+
+
 class ConfigMergeTest(unittest.TestCase):
     def base(self):
         return autoplace._default_config()
