@@ -1,0 +1,29 @@
+# UTF-8
+# PyInstaller Windows 版本资源：给 AutoPlace.exe 写入文件版本 / 产品信息
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 2, 0, 0),
+    prodvers=(1, 2, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable('080404b0', [
+        StringStruct('CompanyName', 'AutoPlace'),
+        StringStruct('FileDescription', 'AutoPlace - 按程序名把窗口固定到指定屏幕'),
+        StringStruct('FileVersion', '1.2.0'),
+        StringStruct('InternalName', 'AutoPlace'),
+        StringStruct('LegalCopyright', 'MIT License'),
+        StringStruct('OriginalFilename', 'AutoPlace.exe'),
+        StringStruct('ProductName', 'AutoPlace'),
+        StringStruct('ProductVersion', '1.2.0')
+      ])
+    ]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)

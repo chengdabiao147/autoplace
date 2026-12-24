@@ -213,6 +213,21 @@
   }
   .toast.show { opacity: 1; transform: none; }
   .toast.err { background: var(--warn); }
+
+  .ver { font-size: 11px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+  .banner {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin: 0 0 14px; padding: 10px 14px; border-radius: 8px;
+    font-size: 12.5px; border: 1px solid var(--line);
+    background: var(--card); color: var(--text);
+  }
+  .banner[hidden] { display: none; }
+  .banner.warn { background: #fff4e5; border-color: #f0c27b; color: #7a4a00; }
+  .banner.info { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
+  @media (prefers-color-scheme: dark) {
+    .banner.warn { background: #3a2a10; border-color: #8a6420; color: #ffd58a; }
+  }
+  .banner .spacer { flex: 1; }
 </style>
 </head>
 <body>
@@ -221,7 +236,7 @@
     <div class="brand">
       <div class="logo">AP</div>
       <div>
-        <h1>AutoPlace</h1>
+        <h1>AutoPlace<span class="ver" id="ver"></span></h1>
         <div class="sub">按程序把窗口固定到指定屏幕 · 保存后立即生效</div>
       </div>
     </div>
@@ -229,7 +244,12 @@
     <span id="statusPill" class="on-pill">运行中</span>
     <span id="monitors" class="monitors"></span>
     <button class="mini" id="btnNameMonitors">命名屏幕</button>
+    <button class="mini" id="exportCfg" title="把当前配置导出为 JSON 文件">导出配置</button>
+    <button class="mini" id="importCfg" title="从 JSON 文件导入配置（覆盖当前配置）">导入配置</button>
+    <input type="file" id="importFile" accept=".json,application/json" hidden>
   </header>
+
+  <div id="adminBar" class="banner" hidden></div>
 
   <section class="card">
     <div class="card-head">
@@ -398,6 +418,51 @@ function renderMonitors() {
   // 保留用户当下已选但未保存的值，避免命名屏幕等重渲染把它冲回旧值
   const keep = dt.options.length ? dt.value : defaultTarget();
   dt.innerHTML = targetOptions(keep);
+  const ver = document.getElementById("ver");
+  if (STATE.version) ver.textContent = "v" + STATE.version;
+}
+
+// ---------- 权限提示条 ----------
+function renderAdminBar() {
+  const bar = document.getElementById("adminBar");
+  if (!bar) return;
+  const needs = !!STATE.needs_admin;
+  const elevated = STATE.elevated !== false;   // 旧后端没这个字段时按已提权处理
+  const dismissed = localStorage.getItem("ap_admin_tip") === "1";
+  if (needs) {
+    const exes = (STATE.blocked_exes || []).slice(0, 4).join("、");
+    bar.className = "banner warn";
+    bar.innerHTML = `<span>检测到 <b>${esc(exes)}</b> 以管理员身份运行，AutoPlace 当前权限不足，无法移动这些窗口。</span>` +
+      `<div class="spacer"></div><button class="mini" id="btnRestartAdmin">以管理员身份重启</button>`;
+    bar.hidden = false;
+    bar.querySelector("#btnRestartAdmin").addEventListener("click", restartAsAdmin);
+  } else if (!elevated && !dismissed) {
+    bar.className = "banner info";
+    bar.innerHTML = `<span>AutoPlace 当前以普通权限运行，部分以管理员身份运行的程序（如游戏加速器）窗口无法移动。</span>` +
+      `<div class="spacer"></div><button class="mini" id="btnRestartAdmin">以管理员身份重启</button>` +
+      `<button class="mini ghost" id="btnDismissAdmin">知道了</button>`;
+    bar.hidden = false;
+    bar.querySelector("#btnRestartAdmin").addEventListener("click", restartAsAdmin);
+    bar.querySelector("#btnDismissAdmin").addEventListener("click", () => {
+      localStorage.setItem("ap_admin_tip", "1");
+      bar.hidden = true;
+    });
+  } else {
+    bar.hidden = true;
+  }
+}
+async function restartAsAdmin() {
+  const btn = document.getElementById("btnRestartAdmin");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api("/api/restart-admin", { method: "POST" });
+    const j = await r.json();
+    if (j.ok) toast("已发起管理员重启，请在 UAC 弹窗中点「是」；本页稍后会断开");
+    else { toast("重启失败：UAC 被拒绝，或当前账户不在管理员组", true); if (btn) btn.disabled = false; }
+  } catch (e) {
+    toast("重启失败：" + e, true);
+    if (btn) btn.disabled = false;
+  }
 }
 function renderNameRows() {
   const box = document.getElementById("nameRows");
@@ -586,6 +651,7 @@ function syncPendingSelections() {
 
 function renderAll() {
   renderMonitors();
+  renderAdminBar();
   renderConfigured();
   renderUnconfigured();
   renderHiddenInfo();
@@ -699,6 +765,44 @@ document.getElementById("btnNameMonitors").addEventListener("click", () => {
   renderNameRows();
   document.getElementById("namePanel").classList.toggle("open");
 });
+
+// ---------- 配置导出 / 导入 ----------
+document.getElementById("exportCfg").addEventListener("click", () => {
+  syncVisibleRows();
+  const a = document.createElement("a");
+  a.href = "/api/config/export?token=" + encodeURIComponent(TOKEN);
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast("已导出当前生效的配置");
+});
+document.getElementById("importCfg").addEventListener("click", () => {
+  document.getElementById("importFile").click();
+});
+document.getElementById("importFile").addEventListener("change", async (e) => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  if (!confirm("导入将覆盖当前全部配置（旧配置自动保留为 config.json.bak），继续？")) return;
+  try {
+    const text = await f.text();
+    const r = await api("/api/config/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: text,
+    });
+    const j = await r.json();
+    if (j.ok) {
+      await loadState();
+      toast(`已导入配置：${j.rules == null ? 0 : j.rules} 条规则，立即生效`);
+    } else {
+      toast("导入失败：" + (j.error || "未知错误"), true);
+    }
+  } catch (err) {
+    toast("导入失败：" + err, true);
+  }
+});
 loadState();
 
 // 「最近打开」随时在变：开个程序就能在右栏看到，不用手动刷新
@@ -707,6 +811,14 @@ setInterval(async () => {
   try {
     const r = await api("/api/state");
     const s = await r.json();
+    // 权限提示条：后台检测到提权窗口挪不动时及时冒出来
+    const prevAdmin = `${STATE.needs_admin}|${STATE.elevated}|${(STATE.blocked_exes || []).join(",")}`;
+    STATE.needs_admin = s.needs_admin;
+    STATE.elevated = s.elevated;
+    STATE.blocked_exes = s.blocked_exes || [];
+    if (`${STATE.needs_admin}|${STATE.elevated}|${(STATE.blocked_exes || []).join(",")}` !== prevAdmin) {
+      renderAdminBar();
+    }
     const list = s.orphans || [];
     const sig = orphanSig(list);
     if (sig === _orphanSig) return;   // 没变化就不重建右栏，避免关掉正在展开的下拉

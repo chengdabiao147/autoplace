@@ -93,6 +93,9 @@ NOTIFYICON_VERSION_4 = 4
 NIF_MESSAGE = 0x01
 NIF_ICON = 0x02
 NIF_TIP = 0x04
+NIF_INFO = 0x10
+NIIF_INFO = 0x01
+NIIF_WARNING = 0x02
 
 TPM_LEFTALIGN = 0x0000
 TPM_RIGHTBUTTON = 0x0002
@@ -569,11 +572,18 @@ def relaunch_as_admin(params=""):
     sh.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
                                  wintypes.LPCWSTR, wintypes.LPCWSTR, c_int]
     script = os.path.abspath(sys.argv[0])
-    arg = '"%s"' % script
-    if params:
-        arg += " " + params
-    rc = sh.ShellExecuteW(None, "runas", sys.executable, arg,
-                          os.path.dirname(script), 1)
+    if getattr(sys, "frozen", False):
+        # 打包版：sys.executable 就是 AutoPlace.exe，不能再把脚本路径当参数传
+        exe = sys.executable
+        arg = params or ""
+        cwd = os.path.dirname(exe)
+    else:
+        exe = sys.executable
+        arg = '"%s"' % script
+        if params:
+            arg += " " + params
+        cwd = os.path.dirname(script)
+    rc = sh.ShellExecuteW(None, "runas", exe, arg, cwd, 1)
     return bool(rc and rc > 32)
 
 
@@ -1048,6 +1058,20 @@ class Tray:
             return
         nid = self._nic(tooltip)
         shell32.Shell_NotifyIconW(NIM_MODIFY, byref(nid))
+
+    def notify(self, title, text, warning=False):
+        """弹一次托盘气泡提示。失败不抛异常（图标没注册成功时直接放弃）。"""
+        if not self.hwnd or not getattr(self, "icon_ok", False):
+            return False
+        try:
+            nid = self._nic("")
+            nid.uFlags = NIF_INFO
+            nid.szInfo = str(text)[:255]
+            nid.szInfoTitle = str(title)[:63]
+            nid.dwInfoFlags = NIIF_WARNING if warning else NIIF_INFO
+            return bool(shell32.Shell_NotifyIconW(NIM_MODIFY, byref(nid)))
+        except Exception:
+            return False
 
     def _proc(self, hwnd, msg, wparam, lparam):
         try:

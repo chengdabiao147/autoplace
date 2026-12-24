@@ -1,5 +1,39 @@
 # 变更说明
 
+## 2026-12-25 · 权限引导、配置导入导出、纯逻辑测试与免 Python 打包（v1.2.0）
+
+本轮面向「别人拿到能不能直接用」补齐交付能力，并同步 README（中英双语）、使用手册与本文件。
+
+### 1. 权限引导
+
+- 首次以普通权限启动时用托盘气泡提示一次（标记写入 `%LOCALAPPDATA%\AutoPlace\admin_tip.flag`，不再重复打扰）。
+- 引擎检测到「窗口属于管理员进程、当前权限挪不动」（错误 5 / 提权进程）时，设置页顶部出现黄色提示条，列出被挡的 exe，并提供「以管理员身份重启」按钮（调用 `/api/restart-admin`，先起提权实例再延迟退出旧实例）。
+- 普通权限但尚未遇到失败时，设置页顶部显示可关闭的浅色提示条（「知道了」后记入浏览器本地存储）。
+- 托盘气泡复用系统通知区域，不额外弹窗；已提权运行时所有提示自动隐藏。
+
+### 2. 配置导入导出
+
+- 设置页右上角新增「导出配置」：把当前生效配置下载为 `autoplace-config-日期时间.json`（`GET /api/config/export`，带 `Content-Disposition`）。
+- 新增「导入配置」：选择 JSON 后确认覆盖，后端按字段整份校验（缺失字段回默认值，`autostart` 仍由托盘开关管理），写盘成功才替换运行中配置（`POST /api/config/import`）。
+- 非法文件（非对象、缺少全部已知字段）直接返回错误，不改动现有配置；覆盖前旧配置照常保留为 `config.json.bak`。
+
+### 3. 纯逻辑测试与 CI
+
+- 新增 `tools/test_logic.py`（标准库 `unittest`，26 个用例）：目标屏解析（primary/secondary/`monitor:N`/`device:`/四方位/三屏）、屏幕默认命名、规则键与字段归一化、规则匹配（标题/命令行懒加载/路径/通配/首条命中）、配置字段校验、`recheck_ms` 校验。不启动真实应用、不读写用户配置，秒级跑完。
+- 为便于测试抽出纯函数：`pick_monitor_from`、`auto_monitor_names_from`、`match_rule`、`_merge_config`，`Engine` 原方法改为委托，行为不变。
+- 新增 `.github/workflows/tests.yml`，在 `windows-latest` 上自动跑单测。
+
+### 4. 免 Python 打包版
+
+- 新增 `tools/build_exe.py` 与 `tools/version_info.txt`：PyInstaller onedir + `--windowed` 打包，产物 `dist/AutoPlace/AutoPlace.exe`，`ui.html` / `icon.ico` 打进 `_internal`；`--zip` 生成 `AutoPlace-v<版本>-win64.zip`。
+- 程序支持 `sys.frozen`：值守进程、开机自启（注册表 Run 与计划任务）、管理员重启在打包版下直接启动 `AutoPlace.exe`；`--version` 可查版本。
+- 版本号 `APP_VERSION = 1.2.0`，设置页标题旁显示；设置服务标识更新为 `AutoPlace/1.2`。
+- README / 使用手册新增「下载打包版（无需 Python）」安装路径与 SmartScreen / 杀软放行说明。
+
+### 其他
+
+- 清理 `autoplace.py` 中重复定义的 `_migrate_config`（两份完全相同）。
+
 ## 2026-12-27 · 设置页重构、屏幕命名与边界修复（v1.1.0）
 
 本轮补齐设置页体验与长期运行时的边界问题，并同步 README（中英双语）、使用手册与本文件。

@@ -30,11 +30,24 @@ Windows 10/11 · 纯 Python 标准库 · 零第三方依赖 · MIT
 - **定时巡检**：每 60 秒复查一遍，已经被你拖走的窗口不会被拽回来；手动位置记忆落盘，重启后仍生效。可关掉巡检纠偏，只管新出现的窗口
 - **自动纠偏**：部分软件会抢回自己的记忆位置，真正移动窗口后在 120ms / 900ms 各校正一次（已就位的窗口不重复复查）
 - **边界健壮**：规则键/条件字段大小写自动归一；配置校验类型、事务式保存（写盘失败不改内存），自动保留 `config.json.bak`；目标显示器不存在时写日志而不是静默失效；最小化窗口不触碰
+- **权限引导**：首次以普通权限启动时用托盘气泡提示一次；引擎检测到管理员进程的窗口挪不动时，设置页顶部出现提示条，可一键「以管理员身份重启」
+- **配置导入导出**：设置页右上角导出当前配置为 JSON；导入时整份校验、覆盖生效，旧配置自动留成 `config.json.bak`
+- **免 Python 打包版**：Releases 提供 `AutoPlace-v<版本>-win64.zip`（PyInstaller onedir），解压双击 `AutoPlace.exe` 即用
 - **常驻托盘**：不占任务栏，右键图标开关、改设置、看日志、退出
 - **双进程互监**：活跃进程旁边常驻一个值守进程，活跃进程崩溃或被任务管理器结束，值守在 15 秒内**原位接管**（自己变成活跃进程，不依赖再开新进程）
 - **分辨率全动态读取**：不写死任何屏幕尺寸，换显示器不用改配置
 
 ## 快速开始
+
+**方式一：下载打包版（无需 Python）**
+
+到 [Releases](https://github.com/chengdabiao147/autoplace/releases/latest) 下载 `AutoPlace-v<版本>-win64.zip`，解压到任意目录（如 `D:\Tools\AutoPlace`），双击 `AutoPlace.exe` 即可。`AutoPlace.exe` 依赖旁边的 `_internal` 文件夹，整个 `AutoPlace` 目录要一起保留。
+
+- 仅支持 Windows 10/11 x64，无需安装 Python。
+- 首次运行 SmartScreen 可能提示「Windows 已保护你的电脑」→ 点「更多信息」→「仍要运行」；杀软误报同理放行（原因见下方说明）。
+- 打包版与源码版功能一致，配置同样在 `%LOCALAPPDATA%\AutoPlace`，两者可以混用。
+
+**方式二：从源码运行（需要 Python 3.9+）**
 
 **前置要求**
 
@@ -127,6 +140,23 @@ py -3 tools/test_batch.py --only 记事本 Edge    # 名字或路径里含关键
 | `note` | 否 | 备注，只显示在结果里 |
 
 判定不只看位置：位置对、但 `events.log` 点名这个 exe 移动失败（提权进程挪不动）时打 `WARN`，避免把「程序自己记住了上次位置」误判成通过。
+
+## 纯逻辑测试（无需启动应用）
+
+`tools/test_logic.py` 只测纯函数：目标屏解析、屏幕默认命名、规则归一化与匹配、配置字段校验、`recheck_ms` 校验。不启动任何程序、不读写你的配置，秒级跑完，已接入 GitHub Actions（`.github/workflows/tests.yml`）。
+
+```bash
+python tools/test_logic.py
+```
+
+## 打包免 Python 版（开发者）
+
+```bash
+pip install pyinstaller
+python tools/build_exe.py --zip     # 产物：dist/AutoPlace/AutoPlace.exe 与 dist/AutoPlace-v<版本>-win64.zip
+```
+
+打包用 PyInstaller onedir 模式（`--windowed`），`ui.html` 与 `icon.ico` 一并打进 `_internal`；程序检测到 `sys.frozen` 后，值守进程、开机自启计划任务、管理员重启都改为直接启动 `AutoPlace.exe`。版本号只在 `autoplace.py` 的 `APP_VERSION` 与 `tools/version_info.txt` 两处维护。
 
 ## 配置
 
@@ -324,6 +354,9 @@ AutoPlace pins each program's windows to a chosen monitor on multi-monitor Windo
 - **Login → main window**: if the same window grows by >25% on its own, it is laid out again; small dialogs (<25 % of work area, or both width and height below `small_window_size`) are moved without being maximized.
 - **Robustness**: rule keys/condition names are lower-cased on load/save; config is type-validated; saving is transactional (disk write succeeds before runtime config is swapped); previous config is kept as `config.json.bak` and auto-recovered if `config.json` is corrupted. Missing target monitors are logged (`目标屏幕不存在：…`) instead of silently ignored; minimized windows are never touched.
 - **Dual-process keepalive**: a standby process takes over in place within ~15 s if the active one dies; tray **Quit** writes `disabled.flag` so standby does not resurrect it.
+- **Elevation guidance**: one-time tray notice on first non-elevated start; when an elevated window cannot be moved, the settings page shows a banner with a one-click **Restart as administrator**.
+- **Config import / export**: export the active config as JSON from the settings header; importing validates the whole file, replaces the config, and keeps the previous one as `config.json.bak`.
+- **Prebuilt exe**: `AutoPlace-v<version>-win64.zip` on Releases (PyInstaller onedir), no Python required.
 - **Tray menu**: Settings…, Reload config, Clear manual-position memory, View log, Enable auto-placement, Start at login, Restart as administrator (when not elevated), Quit.
 
 ### Requirements
@@ -336,6 +369,10 @@ AutoPlace pins each program's windows to a chosen monitor on multi-monitor Windo
 | Browser | Edge or Chrome for the settings page (Edge ships with Windows) |
 
 ### Quick start
+
+**Option A — prebuilt exe (no Python needed):** download `AutoPlace-v<version>-win64.zip` from [Releases](https://github.com/chengdabiao147/autoplace/releases/latest), extract it anywhere and run `AutoPlace.exe` (keep the `_internal` folder next to it). Windows 10/11 x64 only; allow it through SmartScreen / antivirus if prompted.
+
+**Option B — from source (Python 3.9+):**
 
 ```bat
 git clone https://github.com/chengdabiao147/autoplace.git

@@ -27,6 +27,9 @@ import scanner            # noqa: E402
 import webui              # noqa: E402
 import winapi             # noqa: E402
 
+APP_VERSION = "1.2.0"
+IS_FROZEN = bool(getattr(sys, "frozen", False))   # PyInstaller 打包版
+
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_KEY = "AutoPlace"
 MUTEX_NAME = "Local\\AutoPlace_SingleInstance"
@@ -52,6 +55,7 @@ MAIN_PID = os.path.join(DATA_DIR, "main.pid")
 DOG_PID = os.path.join(DATA_DIR, "watchdog.pid")
 DISABLED_FLAG = os.path.join(DATA_DIR, "disabled.flag")    # 存在 = 用户主动退出，看护别拉起
 EVENTS_LOG = os.path.join(DATA_DIR, "events.log")
+ADMIN_TIP_FLAG = os.path.join(DATA_DIR, "admin_tip.flag")  # 已提示过「普通权限无法移动提权窗口」
 
 HEARTBEAT_SEC = 10
 GUARD_SEC = 15
@@ -206,7 +210,7 @@ def _kill_stale(pid):
     if not pid or pid == os.getpid():
         return
     p = (winapi.process_path(pid) or "").lower()
-    if not p.endswith(("pythonw.exe", "python.exe")):
+    if not p.endswith(("pythonw.exe", "python.exe", "autoplace.exe")):
         event("跳过结束 pid=%d：已不是 python 进程" % pid)
         return
     subprocess.run(["taskkill", "/F", "/PID", str(pid)],
@@ -215,31 +219,19 @@ def _kill_stale(pid):
 
 def spawn_standby():
     """拉起值守进程：它只盯着活跃进程，等它没了就原位接管，不需要再开新进程。"""
-    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    if not os.path.exists(pyw):
-        pyw = sys.executable
-    script = os.path.join(BASE, "autoplace.py")
-    ok = shell_launch(pyw, f'"{script}" --standby')
+    if IS_FROZEN:
+        ok = shell_launch(sys.executable, "--standby")
+    else:
+        pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if not os.path.exists(pyw):
+            pyw = sys.executable
+        script = os.path.join(BASE, "autoplace.py")
+        ok = shell_launch(pyw, f'"{script}" --standby')
     event("值守拉起 " + ("成功" if ok else "失败"))
     return ok
 
 
 # ---------------------------------------------------------------- 配置
-
-def _migrate_config():
-    """旧版把 config.json 放在程序目录，第一次运行时搬一份到数据目录。
-
-    只复制不删除：旧文件留着不影响使用，用户自己删也安全。
-    """
-    if os.path.exists(CONFIG_FILE) or not os.path.exists(LEGACY_CONFIG_FILE):
-        return
-    try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        shutil.copy2(LEGACY_CONFIG_FILE, CONFIG_FILE)
-        log("配置已迁移到 %s" % CONFIG_FILE)
-    except OSError as e:
-        log("配置迁移失败：%r" % (e,))
-
 
 def _valid_target(target):
     if target in ("primary", "secondary", "none", "left", "right", "top", "bottom"):
@@ -356,8 +348,24 @@ def load_config():
     if not isinstance(data, dict):
         log("配置顶层不是对象，使用默认值")
         return cfg
+    return _merge_config(cfg, data)
 
-    # 逐字段校验类型，避免 "false"/"0" 之类的字符串被当成真值
+
+# 配置文件里认得的字段（用于判断导入的 JSON 是不是 AutoPlace 配置）
+CONFIG_KEYS = (
+    "enabled", "default_target", "default_maximize", "rules", "ignore_exe",
+    "hidden_exe", "monitor_names", "ignore_titles", "ignore_cmdlines",
+    "sweep_pullback", "small_window_ratio", "small_window_size",
+    "recheck_ms", "autostart",
+)
+
+
+def _merge_config(cfg, data):
+    """把已读入的配置数据逐字段校验后并入 cfg（就地修改并返回）。
+
+    load_config 与设置页「导入配置」共用这一段：类型不对的字段一律忽略并保留
+    cfg 原值，避免 "false"/"0" 之类的字符串被当成真值。
+    """
     for k in ("enabled", "default_maximize", "sweep_pullback", "autostart"):
         if isinstance(data.get(k), bool):
             cfg[k] = data[k]
@@ -449,6 +457,8 @@ CREATE_NO_WINDOW = 0x08000000
 
 
 def _run_command():
+    if IS_FROZEN:
+        return f'"{sys.executable}"'
     pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     if not os.path.exists(pyw):
         pyw = sys.executable
@@ -510,20 +520,24 @@ def install_task():
 
     建任务需要管理员权限：普通权限下只会在日志里留一句失败原因。
     """
-    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    if not os.path.exists(pyw):
-        pyw = sys.executable
-    arg = os.path.join(BASE, "autoplace.py")
+    if IS_FROZEN:
+        exe, arg, arg_part = sys.executable, "", ""
+    else:
+        pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if not os.path.exists(pyw):
+            pyw = sys.executable
+        exe, arg = pyw, os.path.join(BASE, "autoplace.py")
+        arg_part = "-Argument '\"%s\"' " % arg.replace("'", "''")
     ps = (
         "$ErrorActionPreference='Stop';"
-        "$a=New-ScheduledTaskAction -Execute '%s' -Argument '\"%s\"';"
+        "$a=New-ScheduledTaskAction -Execute '%s' %s;"
         "$t=New-ScheduledTaskTrigger -AtLogOn;"
         "$p=New-ScheduledTaskPrincipal -UserId \"$env:USERDOMAIN\\$env:USERNAME\" "
         "-LogonType Interactive -RunLevel Highest;"
         "Register-ScheduledTask -TaskName '%s' -Action $a -Trigger $t "
         "-Principal $p -Force | Out-Null;"
         "Write-Output 'OK'"
-    ) % (pyw.replace("'", "''"), arg.replace("'", "''"), TASK_NAME)
+    ) % (exe.replace("'", "''"), arg_part, TASK_NAME)
 
     ok, msg = _ps(ps)
     if not ok or "OK" not in msg:
@@ -656,6 +670,111 @@ def _rules_for(rules, key):
     return []
 
 
+def auto_monitor_names_from(mons):
+    """按主屏相对位置生成默认名；与分辨率、排列顺序无关。"""
+    prim = next((m for m in mons if m["primary"]), mons[0] if mons else None)
+    out, counts = {}, {}
+    for m in mons:
+        if prim and m["device"] == prim["device"]:
+            name = "主屏"
+        elif prim:
+            px1, py1, px2, py2 = prim["rect"]
+            x1, y1, x2, y2 = m["rect"]
+            if y1 >= py2 - 20:
+                side = "下屏"
+            elif y2 <= py1 + 20:
+                side = "上屏"
+            elif x1 >= px2 - 20:
+                side = "右屏"
+            elif x2 <= px1 + 20:
+                side = "左屏"
+            else:
+                side = "屏幕"
+            counts[side] = counts.get(side, 0) + 1
+            name = side if counts[side] == 1 else f"{side}{counts[side]}"
+        else:
+            name = f"屏幕{m['index']}"
+        out[m["device"]] = name
+    return out
+
+
+def pick_monitor_from(mons, target):
+    """在给定显示器列表里解析目标屏。纯函数，不碰全局状态，方便单测。"""
+    if not mons:
+        return None
+    if target == "primary":
+        for m in mons:
+            if m["primary"]:
+                return m
+        return mons[0]
+    if target == "secondary":
+        # 优先非主屏中最靠左的那块（兼容原有行为）
+        non_primary = [m for m in mons if not m["primary"]]
+        return non_primary[0] if non_primary else None
+    if not isinstance(target, str):
+        return None
+    t = target.strip().lower()
+    if t.startswith("monitor:"):
+        try:
+            idx = int(t.split(":", 1)[1])
+        except ValueError:
+            return None
+        for m in mons:
+            if m["index"] == idx:
+                return m
+        return None
+    if t.startswith("device:"):
+        dev = t[7:].strip()
+        for m in mons:
+            if m["device"].lower() == dev.lower():
+                return m
+        return None
+    # 相对主屏方位：left / right / top / bottom
+    prim = next((m for m in mons if m["primary"]), mons[0])
+    px1, py1, px2, py2 = prim["rect"]
+    if t == "left":
+        cands = [m for m in mons if m["rect"][2] <= px1]
+        return max(cands, key=lambda m: m["rect"][2]) if cands else None
+    if t == "right":
+        cands = [m for m in mons if m["rect"][0] >= px2]
+        return min(cands, key=lambda m: m["rect"][0]) if cands else None
+    if t == "top":
+        cands = [m for m in mons if m["rect"][3] <= py1]
+        return max(cands, key=lambda m: m["rect"][3]) if cands else None
+    if t == "bottom":
+        cands = [m for m in mons if m["rect"][1] >= py2]
+        return min(cands, key=lambda m: m["rect"][1]) if cands else None
+    return None
+
+
+def match_rule(candidates, title, path="", cmdline_getter=None):
+    """从候选规则里取第一条命中标题/命令行/路径的规则，返回字段名小写化的副本。
+
+    - title / cmdline / path 条件都是「包含」且不区分大小写；留空 = 通配。
+    - cmdline 只在真的遇到带 cmdline 条件的规则时才调用 cmdline_getter 读取，
+      没有这类条件时一次系统调用都不花。
+    """
+    cmdline = None
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        want = str(cand.get("title") or "").strip().lower()
+        if want and want not in (title or ""):
+            continue
+        want_cmd = str(cand.get("cmdline") or "").strip().lower()
+        if want_cmd:
+            if cmdline is None:
+                raw = cmdline_getter() if cmdline_getter else ""
+                cmdline = (raw or "").lower()
+            if want_cmd not in cmdline:
+                continue
+        want_path = str(cand.get("path") or "").strip().lower()
+        if want_path and want_path not in (path or "").lower():
+            continue
+        return {k.lower(): v for k, v in cand.items()}
+    return {}
+
+
 class Engine:
     """窗口定位引擎。
 
@@ -741,31 +860,7 @@ class Engine:
     # ---------------- 屏幕命名（按 Windows 位置自动命名，用户可改别名）
     def auto_monitor_names(self):
         """按主屏相对位置生成默认名；与分辨率、排列顺序无关。"""
-        mons = self.get_monitors()
-        prim = next((m for m in mons if m["primary"]), mons[0] if mons else None)
-        out, counts = {}, {}
-        for m in mons:
-            if prim and m["device"] == prim["device"]:
-                name = "主屏"
-            elif prim:
-                px1, py1, px2, py2 = prim["rect"]
-                x1, y1, x2, y2 = m["rect"]
-                if y1 >= py2 - 20:
-                    side = "下屏"
-                elif y2 <= py1 + 20:
-                    side = "上屏"
-                elif x1 >= px2 - 20:
-                    side = "右屏"
-                elif x2 <= px1 + 20:
-                    side = "左屏"
-                else:
-                    side = "屏幕"
-                counts[side] = counts.get(side, 0) + 1
-                name = side if counts[side] == 1 else f"{side}{counts[side]}"
-            else:
-                name = f"屏幕{m['index']}"
-            out[m["device"]] = name
-        return out
+        return auto_monitor_names_from(self.get_monitors())
 
     def monitor_name(self, device):
         custom = (self.cfg.get("monitor_names") or {}).get(device)
@@ -827,52 +922,7 @@ class Engine:
         return _valid_target(target)
 
     def pick_monitor(self, target):
-        mons = self.get_monitors()
-        if not mons:
-            return None
-        if target == "primary":
-            for m in mons:
-                if m["primary"]:
-                    return m
-            return mons[0]
-        if target == "secondary":
-            # 优先非主屏中最靠左的那块（兼容原有行为）
-            non_primary = [m for m in mons if not m["primary"]]
-            return non_primary[0] if non_primary else None
-        if not isinstance(target, str):
-            return None
-        t = target.strip().lower()
-        if t.startswith("monitor:"):
-            try:
-                idx = int(t.split(":", 1)[1])
-            except ValueError:
-                return None
-            for m in mons:
-                if m["index"] == idx:
-                    return m
-            return None
-        if t.startswith("device:"):
-            dev = t[7:].strip()
-            for m in mons:
-                if m["device"].lower() == dev.lower():
-                    return m
-            return None
-        # 相对主屏方位：left / right / top / bottom
-        prim = next((m for m in mons if m["primary"]), mons[0])
-        px1, py1, px2, py2 = prim["rect"]
-        if t == "left":
-            cands = [m for m in mons if m["rect"][2] <= px1]
-            return max(cands, key=lambda m: m["rect"][2]) if cands else None
-        if t == "right":
-            cands = [m for m in mons if m["rect"][0] >= px2]
-            return min(cands, key=lambda m: m["rect"][0]) if cands else None
-        if t == "top":
-            cands = [m for m in mons if m["rect"][3] <= py1]
-            return max(cands, key=lambda m: m["rect"][3]) if cands else None
-        if t == "bottom":
-            cands = [m for m in mons if m["rect"][1] >= py2]
-            return min(cands, key=lambda m: m["rect"][1]) if cands else None
-        return None
+        return pick_monitor_from(self.get_monitors(), target)
 
     # ---------------- 补扫与巡检
 
@@ -1113,23 +1163,10 @@ class Engine:
 
             # 同一 exe 可以有多条规则（config.json 里写成数组），按顺序取第一条
             # 标题/命令行/路径都命中的；没写条件的规则视为通配。
-            rule = {}
-            for cand in candidates:
-                want = str(cand.get("title") or "").strip().lower()
-                if want and want not in title:
-                    continue
-                want_cmd = str(cand.get("cmdline") or "").strip().lower()
-                if want_cmd:
-                    if cmdline is None:
-                        cmdline = (winapi.process_cmdline(pid.value) or "").lower()
-                    if want_cmd not in cmdline:
-                        continue
-                want_path = str(cand.get("path") or "").strip().lower()
-                if want_path and want_path not in (path or "").lower():
-                    continue
-                rule = cand
-                break
-            rule = {k.lower(): v for k, v in rule.items()}
+            rule = match_rule(
+                candidates, title, path,
+                lambda: cmdline if cmdline is not None
+                else (winapi.process_cmdline(pid.value) or ""))
             # 无标题时只有明确规则命中才提前定位；带 title 条件的规则不会进入 rule
             if title_empty and not rule:
                 return
@@ -1338,12 +1375,19 @@ class Engine:
         for m in scanner.monitor_summary():
             m["name"] = custom_names.get(m["device"]) or auto_names.get(m["device"], m["label"])
             monitors.append(m)
+        now = time.time()
+        blocked = sorted(e for e, (ts, why) in self.unmovable_exes.items()
+                         if why == "elevated" and now - ts < 1800)
         return {
             "monitors": monitors,
             "apps": apps,
             "config": self.cfg,
             "orphans": self.orphan_list(),
             "running": True,
+            "version": APP_VERSION,
+            "elevated": winapi.self_elevated(),
+            "blocked_exes": blocked,
+            "needs_admin": bool(blocked),
         }
 
     def apply(self, data):
@@ -1395,6 +1439,35 @@ class Engine:
         self.q.put(("__sweep__", 0, 0.0))
         return True
 
+    # ---------------- 配置导出 / 导入（给设置页用）
+
+    def export_config(self):
+        """当前生效配置的完整副本，供导出为 JSON 文件。"""
+        return copy.deepcopy(self.cfg)
+
+    def import_config(self, data):
+        """整份替换配置：按字段校验后落盘，成功才替换运行中的配置。
+
+        与 apply() 的「局部更新」不同，这里以默认配置为底，缺失字段回默认值，
+        避免导入一份残缺文件后残留旧规则。autostart 由托盘菜单单独管，不随导入变。
+        覆盖前 save_config 会把旧文件留成 config.json.bak。
+        """
+        if not isinstance(data, dict):
+            raise ValueError("配置必须是 JSON 对象")
+        if not any(k in data for k in CONFIG_KEYS):
+            raise ValueError("不是有效的 AutoPlace 配置（缺少 rules / default_target 等字段）")
+        cfg = _merge_config(_default_config(), data)
+        cfg["autostart"] = bool(self.cfg.get("autostart", False))
+        if not save_config(cfg):
+            raise RuntimeError("写入配置失败，已保留原配置")
+        self.cfg = cfg
+        self.unmovable_exes.clear()
+        self.recent.clear()
+        self._missing_mon.clear()
+        self.q.put(("__sweep__", 0, 0.0))
+        log(f"已导入配置：{len(cfg.get('rules') or {})} 条规则")
+        return {"ok": True, "rules": len(cfg.get("rules") or {})}
+
 
 # ---------------------------------------------------------------- 程序主体
 
@@ -1405,6 +1478,9 @@ class App:
             get_state=self.engine.state,
             apply_config=self.engine.apply,
             rescan=lambda: self.engine.apps(force=True),
+            restart_admin=lambda: self.restart_as_admin(from_http=True),
+            export_config=self.engine.export_config,
+            import_config=self.engine.import_config,
         )
         self.tray = winapi.Tray("AutoPlace 运行中", self.on_command)
         self.hook = winapi.ShowHook(self.engine.on_show)
@@ -1518,12 +1594,7 @@ class App:
             set_autostart(not autostart_installed())
             self.refresh_tip()
         elif label == MENU_ADMIN:
-            # 先起提权实例，再退自己：新实例会等锁，不会把自己降级成值守
-            if winapi.relaunch_as_admin():
-                log("已发起管理员重启，旧实例退出")
-                self.shutdown()
-            else:
-                log("管理员重启失败：UAC 被拒绝，或当前账户不在管理员组")
+            self.restart_as_admin()
         elif label == MENU_QUIT:
             self.shutdown()
         elif label.startswith("AutoPlace "):
@@ -1532,6 +1603,51 @@ class App:
     def refresh_tip(self):
         on = self.engine.cfg.get("enabled")
         self.tray.set_tip("AutoPlace " + ("运行中" if on else "已暂停"))
+
+    def restart_as_admin(self, from_http=False):
+        """发起管理员重启：先起提权实例，再退自己（新实例会等锁，不会降级成值守）。
+
+        从设置页 HTTP 线程调用时不能同步 shutdown（托盘窗口属于主线程），所以延迟退出。
+        """
+        if not winapi.relaunch_as_admin():
+            log("管理员重启失败：UAC 被拒绝，或当前账户不在管理员组")
+            return False
+        log("已发起管理员重启，旧实例退出")
+        if from_http:
+            # HTTP 线程不能直接走 shutdown（托盘窗口属于主线程，跨线程 DestroyWindow/
+            # PostQuitMessage 都不可靠），延迟后写退出标志、收掉值守再直接结束进程。
+            # 新实例启动时会清掉 DISABLED_FLAG 并等单实例锁，不会和旧实例并存。
+            threading.Timer(0.8, self._exit_for_restart).start()
+        else:
+            self.shutdown()
+        return True
+
+    def _exit_for_restart(self):
+        try:
+            _touch(DISABLED_FLAG)
+            _kill_stale(_read_pid(DOG_PID))
+            self._hb_stop.set()
+            self.engine.running = False
+        finally:
+            os._exit(0)
+
+    def maybe_admin_tip(self):
+        """首次以普通权限启动时提示一次：提权程序的窗口挪不动，不是程序坏了。"""
+        if winapi.self_elevated() or os.path.exists(ADMIN_TIP_FLAG):
+            return
+        try:
+            self.tray.notify(
+                "AutoPlace 以普通权限运行",
+                "以管理员身份运行的程序（如部分游戏加速器）窗口无法移动。"
+                "右键托盘图标 →「以管理员身份重启」即可。")
+        except Exception:
+            pass
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(ADMIN_TIP_FLAG, "w", encoding="utf-8") as f:
+                f.write(str(int(time.time())))
+        except OSError:
+            pass
 
     # ---------------- 打开日志
 
@@ -1710,6 +1826,7 @@ class App:
         if "--debug" not in sys.argv and "--no-watchdog" not in sys.argv:
             self.start_keepalive()
         self.refresh_tip()
+        self.maybe_admin_tip()
         log("AutoPlace 已启动")
         self.tray.run()
 
@@ -1852,6 +1969,12 @@ def run_active(revived=False, have_lock=False):
 
 
 def main():
+    if "--version" in sys.argv:
+        try:
+            print("AutoPlace " + APP_VERSION)
+        except Exception:
+            pass
+        return 0
     if "--install-task" in sys.argv:
         ok = install_task()
         # 走 log 而不是 print：pythonw 下 sys.stdout 是 None，print 会抛

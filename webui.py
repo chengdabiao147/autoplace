@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -15,12 +16,15 @@ UI_FILE = os.path.join(BASE, "ui.html")
 
 
 class _Handler(BaseHTTPRequestHandler):
-    server_version = "AutoPlace/1.1"
+    server_version = "AutoPlace/1.2"
 
     # 由外部注入的回调
     get_state = None
     apply_config = None
     rescan = None
+    restart_admin = None
+    export_config = None
+    import_config = None
     token = ""
 
     def log_message(self, fmt, *args):
@@ -34,13 +38,15 @@ class _Handler(BaseHTTPRequestHandler):
         return (q == self.token or
                 self.headers.get("X-AutoPlace-Token") == self.token)
 
-    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+    def _send(self, code, body, ctype="application/json; charset=utf-8", headers=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -66,6 +72,17 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             try:
                 self._json(self.get_state())
+            except Exception as e:
+                self._json({"error": str(e)}, 500)
+            return
+        if path == "/api/config/export":
+            try:
+                cfg = self.export_config()
+                name = "autoplace-config-%s.json" % time.strftime("%Y%m%d-%H%M%S")
+                body = json.dumps(cfg, ensure_ascii=False, indent=2)
+                self._send(200, body, "application/json; charset=utf-8", {
+                    "Content-Disposition": 'attachment; filename="%s"' % name,
+                })
             except Exception as e:
                 self._json({"error": str(e)}, 500)
             return
@@ -99,6 +116,22 @@ class _Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json({"ok": False, "error": str(e), "apps": []})
             return
+        if path == "/api/config/import":
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                if self.import_config is None:
+                    raise RuntimeError("当前版本不支持导入")
+                self._json(self.import_config(data))
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/restart-admin":
+            try:
+                ok = bool(self.restart_admin and self.restart_admin())
+                self._json({"ok": ok})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
         self._send(404, "not found", "text/plain")
 
 
@@ -110,10 +143,14 @@ class SettingsServer:
     rescan()     -> list(apps)
     """
 
-    def __init__(self, get_state, apply_config, rescan):
+    def __init__(self, get_state, apply_config, rescan,
+                 restart_admin=None, export_config=None, import_config=None):
         self._get_state = get_state
         self._apply = apply_config
         self._rescan = rescan
+        self._restart_admin = restart_admin
+        self._export_config = export_config
+        self._import_config = import_config
         self.httpd = None
         self.port = 0
         self.token = ""
@@ -130,6 +167,12 @@ class SettingsServer:
             "get_state": staticmethod(lambda: self._get_state()),
             "apply_config": staticmethod(lambda d: self._apply(d)),
             "rescan": staticmethod(lambda: self._rescan()),
+            "restart_admin": staticmethod(
+                lambda: self._restart_admin() if self._restart_admin else False),
+            "export_config": staticmethod(
+                lambda: self._export_config() if self._export_config else {}),
+            "import_config": staticmethod(
+                lambda d: self._import_config(d) if self._import_config else {"ok": False}),
         })
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.httpd.daemon_threads = True
