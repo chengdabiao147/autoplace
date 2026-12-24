@@ -98,7 +98,7 @@ DEFAULT_CONFIG = {
     "default_maximize": False,
     "rules": {},
     "ignore_exe": DEFAULT_IGNORE,
-    "hidden_exe": [],          # 设置页里主动隐藏的扫描项，不参与窗口定位
+    "hidden_exe": [],          # 设置页里主动隐藏的扫描项（仅界面隐藏，不影响窗口定位）
     "monitor_names": {},       # 设备名 -> 用户自定义别名，如 \\.\DISPLAY2 = "副屏1"
     "ignore_titles": [],       # 标题包含这些文字的窗口完全不接管（如别的窗口工具管的窗口）
     "ignore_cmdlines": [],     # 命令行包含这些文字的进程完全不接管（如 Edge 指定 profile）
@@ -322,9 +322,19 @@ def _read_config_file(path):
         return json.load(f)
 
 
+def _write_config_file(cfg):
+    """原子写入 config.json（不动 .bak）。调用方负责备份与异常处理。"""
+    tmp = CONFIG_FILE + ".tmp"
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+
 def load_config():
     _migrate_config()
     cfg = _default_config()
+    recovered = False
     try:
         data = _read_config_file(CONFIG_FILE)
     except FileNotFoundError:
@@ -340,6 +350,7 @@ def load_config():
         log(f"配置读取失败，尝试备份：{e!r}")
         try:
             data = _read_config_file(CONFIG_FILE + ".bak")
+            recovered = True
             log("已从 config.json.bak 恢复配置")
         except Exception:
             log("备份也不可用，使用默认值")
@@ -348,7 +359,15 @@ def load_config():
     if not isinstance(data, dict):
         log("配置顶层不是对象，使用默认值")
         return cfg
-    return _merge_config(cfg, data)
+    cfg = _merge_config(cfg, data)
+    if recovered:
+        # 把恢复出来的配置写回主文件：否则下一次 save_config 会把损坏的
+        # config.json 复制成 .bak，把唯一的好备份也覆盖掉。
+        try:
+            _write_config_file(cfg)
+        except Exception as e:
+            log(f"修复 config.json 失败：{e!r}")
+    return cfg
 
 
 # 配置文件里认得的字段（用于判断导入的 JSON 是不是 AutoPlace 配置）
@@ -401,7 +420,6 @@ def _merge_config(cfg, data):
 
 
 def save_config(cfg):
-    tmp = CONFIG_FILE + ".tmp"
     try:
         # 新机器上 %LOCALAPPDATA%\AutoPlace 还不存在。首次运行要在这里落一份默认配置，
         # 不能指望调用方先记过日志（event() 会顺手建目录，但顺序不保证）。
@@ -412,9 +430,7 @@ def save_config(cfg):
                 shutil.copy2(CONFIG_FILE, CONFIG_FILE + ".bak")
             except OSError:
                 pass
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, CONFIG_FILE)
+        _write_config_file(cfg)
         return True
     except Exception as e:
         log(f"配置写入失败：{e!r}")
@@ -580,8 +596,10 @@ def set_autostart(enable):
     else:
         # 关闭时两条路都要清：只删 Run 键的话，计划任务还在，
         # 勾选框会因为 task_installed() 一直显示「已勾上」，取消不掉。
-        if task_installed():
-            remove_task()
+        # 任务删不掉（普通权限）时如实返回失败，不能假装关掉了。
+        if task_installed() and not remove_task():
+            log("关闭自启失败：计划任务需要以管理员身份才能删除")
+            return False
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
                             winreg.KEY_SET_VALUE) as k:
@@ -755,11 +773,12 @@ def match_rule(candidates, title, path="", cmdline_getter=None):
       没有这类条件时一次系统调用都不花。
     """
     cmdline = None
+    title = (title or "").lower()
     for cand in candidates:
         if not isinstance(cand, dict):
             continue
         want = str(cand.get("title") or "").strip().lower()
-        if want and want not in (title or ""):
+        if want and want not in title:
             continue
         want_cmd = str(cand.get("cmdline") or "").strip().lower()
         if want_cmd:
@@ -790,8 +809,9 @@ class Engine:
         self.ignore_hwnds = set()    # 设置窗口等，不参与定位
         self.seen = set()            # (hwnd, pid) 处理过的窗口，仅用于巡检去重
         self.user_moved = set()      # (hwnd, pid) 用户亲手拖过/缩放过，绝不回拉
-        self.user_moved_keys = set() # "exe|title" 持久化版本，重启后仍尊重用户意图
+        self.user_moved_keys = {}    # "exe|title" -> 最后记录时间，重启后仍尊重用户意图
         self.unmovable_exes = {}     # exe -> (ts, 原因)，提权失败按 exe 静默跳过，避免刷屏
+        self._no_max = set()         # (hwnd, pid) 无法最大化的窗口，后续按不最大化处理
         self._load_user_moved()
         self.last_rect = {}          # (hwnd, pid) -> rect，用于识别「登录后界面变大」
         self.sweep_done = False      # 开机补扫是否已执行
@@ -888,24 +908,37 @@ class Engine:
             cutoff = time.time() - 30 * 86400
             items = data.get("items", []) if isinstance(data, dict) else []
             self.user_moved_keys = {
-                str(x["key"]) for x in items
+                str(x["key"]): float(x.get("ts", 0)) for x in items
                 if isinstance(x, dict) and x.get("key") and x.get("ts", 0) > cutoff
             }
-        except (OSError, ValueError):
-            self.user_moved_keys = set()
+        except (OSError, ValueError, TypeError):
+            self.user_moved_keys = {}
 
     def _save_user_moved(self):
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
-            now = time.time()
-            items = [{"key": k, "ts": now} for k in self.user_moved_keys]
+            cutoff = time.time() - 30 * 86400
+            items = [{"key": k, "ts": ts} for k, ts in self.user_moved_keys.items()
+                     if ts > cutoff]
             items = sorted(items, key=lambda x: -x["ts"])[:200]
             tmp = USER_MOVED_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"items": items}, f, ensure_ascii=False)
             os.replace(tmp, USER_MOVED_FILE)
+            self.user_moved_keys = {x["key"]: x["ts"] for x in items}
         except OSError:
             pass
+
+    def _remember_moved_key(self, hwnd, pid):
+        """把窗口当前的 exe|title 记为「用户手动放置」；标题变了也补记新键。
+
+        浏览器切标签、聊天软件换会话都会改标题，只记拖动那一刻的标题的话，
+        下次巡检/重启就会因为标题对不上把窗口拉回去。
+        """
+        key = self._intent_key(hwnd, pid)
+        if key and key not in self.user_moved_keys:
+            self.user_moved_keys[key] = time.time()
+            self._save_user_moved()
 
     def clear_user_moved(self):
         self.user_moved.clear()
@@ -955,7 +988,7 @@ class Engine:
             if not initial and (key in self.user_moved or
                                 (not pullback and key in self.seen)):
                 continue
-            self._apply(hwnd, 0)
+            self._apply(hwnd, 0, from_sweep=True)
             if self._last_moved:
                 moved += 1
             if self._last_moved or self._last_settled:
@@ -964,6 +997,7 @@ class Engine:
         # 只保留仍存在的窗口：既防集合无限增长，也避免 hwnd 复用导致串味
         self.seen &= alive
         self.user_moved &= alive
+        self._no_max &= alive
         alive_hwnds = {h for h, _ in alive}
         self.ignore_hwnds &= alive_hwnds
         self.recent = {h: ts for h, ts in self.recent.items() if h in alive_hwnds}
@@ -993,7 +1027,10 @@ class Engine:
         # 用户亲手拖走/缩放的窗口一律不碰（由 MOVESIZEEND 钩子标记）。
         # 旧版这里是「处理过就跳过」，会把「登录成功后同一窗口换内容、
         # 软件自己抢回主屏」这种情况永久放过，所以改成只认用户意图。
-        if (hwnd, self._pid_of(hwnd)) in self.user_moved:
+        key = (hwnd, self._pid_of(hwnd))
+        if key in self.user_moved:
+            # 标题变了（切标签、换会话）就补记新键，重启后也能认出这是用户拖过的
+            self._remember_moved_key(hwnd, key[1])
             return
 
         self.q.put((hwnd, 0, 0.0))
@@ -1003,10 +1040,7 @@ class Engine:
         hwnd = int(hwnd)
         pid = self._pid_of(hwnd)
         self.user_moved.add((hwnd, pid))
-        key = self._intent_key(hwnd, pid)
-        if key and key not in self.user_moved_keys:
-            self.user_moved_keys.add(key)
-            self._save_user_moved()
+        self._remember_moved_key(hwnd, pid)
 
     def start_worker(self):
         threading.Thread(target=self._worker, name="autoplace-engine",
@@ -1060,7 +1094,7 @@ class Engine:
 
     # ---------------- 核心判定
 
-    def _apply(self, hwnd, attempt):
+    def _apply(self, hwnd, attempt, from_sweep=False):
         self._last_moved = False
         self._last_settled = False
         try:
@@ -1094,6 +1128,7 @@ class Engine:
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             key = (hwnd, pid.value)
             if key in self.user_moved:
+                self._remember_moved_key(hwnd, pid.value)
                 return
             path = winapi.process_path(pid.value)
             exe = (path.rsplit("\\", 1)[-1] or "").lower()
@@ -1177,7 +1212,8 @@ class Engine:
             # 没配规则、直接吃默认值的窗口进程，记下来给设置页提示用。
             # 典型：用户给「雷神加速器」选了屏，实际窗口是 leigod.exe。
             if not candidates:
-                self._note_orphan(ident, exe, path, title_raw)
+                self._note_orphan(ident, exe, path, title_raw,
+                                  count=(attempt == 0 and not from_sweep))
 
             if target in (None, "", "none"):
                 return
@@ -1207,6 +1243,9 @@ class Engine:
             maximize = rule.get("maximize")
             if maximize is None:
                 maximize = self.cfg.get("default_maximize", False)
+            if maximize and key in self._no_max:
+                # 这个窗口试过最大化但系统/程序不认，别再每轮巡检重复搬
+                maximize = False
 
             rect = winapi.window_rect(hwnd)
             mon_w = mon["work"][2] - mon["work"][0]
@@ -1247,6 +1286,9 @@ class Engine:
                     ok = winapi.move_to_workarea(hwnd, mon["work"], maximize)
                 if ok:
                     self._last_moved = True
+                    if maximize and not user32.IsZoomed(hwnd):
+                        # 已铺到工作区但没能最大化：记下来，下次按「不最大化」判定
+                        self._no_max.add(key)
                     rect = winapi.window_rect(hwnd)
                 else:
                     # 权限不足（管理员进程的窗口）或被系统拒绝：
@@ -1282,22 +1324,29 @@ class Engine:
 
     # ---------------- 未匹配窗口 / 移动失败记录
 
-    def _note_orphan(self, ident, exe, path, title):
+    def _note_orphan(self, ident, exe, path, title, count=True):
         """记下「没有规则命中、直接吃默认去处」的窗口进程。
 
         设置页拿它提示：你打开的 WPS，窗口其实属于 wps.exe。
+        count=False 用于巡检/纠偏复查：只维持存活，不把「最近打开次数」灌水。
         """
         now = time.time()
         with self.orphans_lock:
             cur = self.orphans.get(ident)
             if cur:
+                if not count:
+                    return
+                # 同一窗口反复触发事件（切标题、纠偏复查）不重复计数
+                if now - cur.get("last_count", 0) < 5:
+                    return
                 cur["ts"] = now
                 cur["count"] = cur.get("count", 0) + 1
+                cur["last_count"] = now
                 if title:
                     cur["title"] = title
             else:
-                self.orphans[ident] = {"exe": exe, "path": path,
-                                       "title": title, "ts": now, "count": 1}
+                self.orphans[ident] = {"exe": exe, "path": path, "title": title,
+                                       "ts": now, "count": 1, "last_count": now}
                 if len(self.orphans) > 40:
                     oldest = min(self.orphans, key=lambda k: self.orphans[k]["ts"])
                     self.orphans.pop(oldest, None)
@@ -1395,8 +1444,8 @@ class Engine:
         if not isinstance(data, dict):
             return False
         cfg = copy.deepcopy(self.cfg)
-        if "enabled" in data:
-            cfg["enabled"] = bool(data["enabled"])
+        if "enabled" in data and isinstance(data["enabled"], bool):
+            cfg["enabled"] = data["enabled"]
         if "default_target" in data and _valid_target(data["default_target"]):
             cfg["default_target"] = str(data["default_target"]).strip().lower()
         if "default_maximize" in data:
@@ -1432,10 +1481,11 @@ class Engine:
             return False
         # 写盘成功才替换：worker / state 读到的是完整的一版
         self.cfg = cfg
-        # 保存后立刻重排一次现存窗口，并清掉提权/去抖缓存
+        # 保存后立刻重排一次现存窗口，并清掉提权/去抖/不可最大化缓存
         self.unmovable_exes.clear()
         self.recent.clear()
         self._missing_mon.clear()
+        self._no_max.clear()
         self.q.put(("__sweep__", 0, 0.0))
         return True
 
@@ -1464,6 +1514,7 @@ class Engine:
         self.unmovable_exes.clear()
         self.recent.clear()
         self._missing_mon.clear()
+        self._no_max.clear()
         self.q.put(("__sweep__", 0, 0.0))
         log(f"已导入配置：{len(cfg.get('rules') or {})} 条规则")
         return {"ok": True, "rules": len(cfg.get("rules") or {})}
@@ -1519,12 +1570,17 @@ class App:
     def _guard_standby(self):
         """值守进程要是没了或卡死，活跃进程这边补一个。"""
         failed = 0
+        next_try = 0.0
         while not self._hb_stop.is_set():
             self._hb_stop.wait(GUARD_SEC)
             if self._hb_stop.is_set():
                 return
             if _age(ALIVE_DOG) < HEARTBEAT_SEC * 6:
                 failed = 0
+                next_try = 0.0
+                continue
+            # 补不上时退避（30s→60s→…上限 5 分钟），别每 15 秒空拉一个必然退出的进程
+            if time.time() < next_try:
                 continue
             old = _read_pid(DOG_PID)
             _kill_stale(old)
@@ -1534,10 +1590,12 @@ class App:
             new = _read_pid(DOG_PID)
             if new == old or not pid_alive(new):
                 failed += 1
+                next_try = time.time() + min(300, 30 * (2 ** (failed - 1)))
                 if failed == 1:
                     event("值守补不上（当前环境禁止创建子进程），仅剩单进程运行")
             else:
                 failed = 0
+                next_try = 0.0
 
     def stop_keepalive(self, disabled):
         self._hb_stop.set()
@@ -1578,6 +1636,11 @@ class App:
             self.open_settings()
         elif label == MENU_RESET:
             self.engine.cfg = load_config()
+            self.engine.unmovable_exes.clear()
+            self.engine.recent.clear()
+            self.engine._missing_mon.clear()
+            self.engine._no_max.clear()
+            self.engine.q.put(("__sweep__", 0, 0.0))
             self.refresh_tip()
             log("配置已重新载入")
         elif label == MENU_CLEAR_MOVED:
@@ -1587,11 +1650,23 @@ class App:
         elif label == MENU_LOGS:
             self.open_logs()
         elif label == MENU_TOGGLE:
-            self.engine.cfg["enabled"] = not self.engine.cfg.get("enabled", True)
-            save_config(self.engine.cfg)
+            cfg = dict(self.engine.cfg)
+            cfg["enabled"] = not cfg.get("enabled", True)
+            if save_config(cfg):
+                self.engine.cfg = cfg
             self.refresh_tip()
         elif label == MENU_AUTOSTART:
-            set_autostart(not autostart_installed())
+            want = not autostart_installed()
+            ok = set_autostart(want)
+            if ok:
+                # 同步配置里的 autostart：否则托盘关掉后，下次启动 start() 看到
+                # 旧值 True 又会把自启装回去
+                cfg = dict(self.engine.cfg)
+                cfg["autostart"] = want
+                if save_config(cfg):
+                    self.engine.cfg = cfg
+            else:
+                log("开机自启设置失败")
             self.refresh_tip()
         elif label == MENU_ADMIN:
             self.restart_as_admin()
@@ -1898,6 +1973,19 @@ def acquire_standby():
     return True
 
 
+def release_standby():
+    """接管成活跃进程后释放值守锁，否则之后拉起的值守进程都拿不到锁。"""
+    global _standby_mutex
+    if _standby_mutex:
+        try:
+            k32 = ctypes.WinDLL("kernel32")
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle(ctypes.c_void_p(_standby_mutex))
+        except Exception:
+            pass
+        _standby_mutex = None
+
+
 def run_standby():
     """值守：只盯活跃进程，发现它没了就原位接管 —— 自己变成活跃进程。
 
@@ -1925,7 +2013,21 @@ def run_standby():
         hb = _age(ALIVE_MAIN)
         if not alive or hb > HEARTBEAT_SEC * 9:
             event(f"活跃进程 {pid} 失联（存活={alive}，心跳={int(hb)}s），准备接管")
-            if acquire_single_instance():
+            if alive:
+                # 主进程还活着但心跳停了：多半卡死，单实例锁被它占着，
+                # 不先结束它，acquire_single_instance 永远失败。
+                event(f"活跃进程 {pid} 仍存活但心跳停止，结束它并接管")
+                _kill_stale(pid)
+                time.sleep(0.5)
+            got = acquire_single_instance()
+            if not got and alive:
+                for _ in range(10):
+                    time.sleep(0.3)
+                    if acquire_single_instance():
+                        got = True
+                        break
+            if got:
+                release_standby()   # 交出值守锁，新活跃进程才能再拉起值守
                 event("接管成功，本进程转为活跃")
                 _touch(ALIVE_MAIN)
                 try:
