@@ -284,7 +284,7 @@ SetWindowPos 到目标屏工作区 + 按需最大化
 
 这几条是 Windows 本身的限制，不是 bug：
 
-- **管理员权限的程序移不动**：Windows 的 UIPI 机制禁止低完整性级别进程操作高完整性级别进程的窗口，普通权限下 `SetWindowPos` 会被拒绝（错误 5）。首次失败时 `events.log` 会写明是哪个程序、什么原因，随后按 exe 静默 30 分钟，不反复重试也不刷日志。托盘右键「以管理员身份重启」可提权并自动注册计划任务（登录时以最高权限运行，之后不再弹 UAC，取决于系统 UAC 档位）；也可手动跑 `pythonw autoplace.py --install-task`（需管理员终端）。不这么做的代价就是这类窗口留在原屏
+- **管理员权限的程序移不动**：Windows 的 UIPI 机制禁止低完整性级别进程操作高完整性级别进程的窗口，普通权限下 `SetWindowPos` 会被拒绝（错误 5）。首次失败时 `events.log` 会写明是哪个程序、什么原因，随后按 exe 静默 30 分钟，不反复重试也不刷日志。托盘右键「以管理员身份重启」可提权并自动注册计划任务（登录时以最高权限运行，之后不再弹 UAC，取决于系统 UAC 档位）；也可手动在管理员终端（`Win+X` →「终端(管理员)」）整段粘贴命令（不新建 .ps1/.bat 脚本）：结束旧实例 → 注册 `RunLevel Highest` 的登录计划任务 → 删旧 `Run` 键 → 立即启动，完整命令见 [使用手册 · 开机自启](docs/使用手册.md#开机自启)。不这么做的代价就是这类窗口留在原屏
 - **启动器和壳进程**：有些程序的窗口不属于你双击的那个 exe。WeGame 的窗口在 `browser.exe`、百度网盘在 `BaiduNetdiskUnite.exe`、WPS 在 `wps.exe`。工具会沿父进程链找配了规则的祖先（WeGame / 百度网盘能覆盖到），但**启动器退出了、主进程独立启动的（WPS、雷神加速器）追不到父链** —— 这时用设置页的「最近打开、但没配规则的程序」，点一下「→ 副屏」就把真实的 exe 加进规则
 - **少数 UWP / 商店应用移动后内部布局错乱**：这类窗口由系统代管，位置改了但内部元素可能没跟着重排，最大化一次再还原通常能恢复
 - **绿色免安装软件扫不到**：没有开始菜单快捷方式、当前也没运行的程序，列表里不会出现（但把它的 exe 名手写进 `rules` 一样能用）
@@ -426,11 +426,11 @@ Or double-click `start.bat`. On first run nothing is moved: `default_target` sta
 | `events.log` | startup / takeover / crash / move failures, rolls at 200 KB |
 | `browser\` | isolated Edge/Chrome profile for the settings page |
 
-The active lock is a named mutex; standby attempts to acquire it and take over when the active process is gone or its heartbeat is stale (>90 s). Autostart can be a HKCU `Run` entry (normal privileges) or a scheduled task at logon with highest privileges (needed to move elevated app windows); **Restart as administrator** from the tray sets up the task.
+The active lock is a named mutex; standby attempts to acquire it and take over when the active process is gone or its heartbeat is stale (>90 s). Autostart can be a HKCU `Run` entry (normal privileges) or a scheduled task at logon with highest privileges (needed to move elevated app windows); **Restart as administrator** from the tray sets up the task, and the manual one-shot paste commands (no script files) are in [manual · 开机自启](docs/使用手册.md#开机自启).
 
 ### Known limitations
 
-- **Elevated programs** (games launchers, accelerators, anything run as administrator) cannot be moved from a normal-privilege process (UIPI / error 5). Launch AutoPlace as administrator, or use **Restart as administrator** in the tray. Failures are logged once per exe, then silenced for 30 minutes.
+- **Elevated programs** (games launchers, accelerators, anything run as administrator) cannot be moved from a normal-privilege process (UIPI / error 5). Launch AutoPlace as administrator, or use **Restart as administrator** in the tray. To make elevation persistent manually without writing any script file, paste the one-shot commands from [manual · 开机自启](docs/使用手册.md#开机自启) into an elevated terminal (`Win+X` → Terminal (Admin)): it stops the normal-privilege instance, registers a logon scheduled task with `RunLevel Highest`, removes the `Run` entry, and starts it right away. Failures are logged once per exe, then silenced for 30 minutes.
 - **Launcher/wrapper processes**: some apps' windows belong to a child exe (`WeGame → browser.exe`, `BaiduNetdisk → BaiduNetdiskUnite.exe`, `WPS → wps.exe`). Parent-chain lookup covers launchers that keep running; for detached launchers, use the right-hand "unconfigured" list to add the real exe.
 - **UWP apps** may need a maximize/restore cycle after being moved to re-layout internal content.
 - **Portable apps** with no shortcut and not running are not scanned; add their exe name to `rules` manually.
