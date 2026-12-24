@@ -176,7 +176,30 @@
         <span class="track"></span>
         <span>默认最大化</span>
       </label>
+      <label class="switch" style="margin-left:8px">
+        <input type="checkbox" id="sweepPullback">
+        <span class="track"></span>
+        <span>巡检纠偏（关掉后只管新窗口，不拽回被外部工具移走的窗口）</span>
+      </label>
     </div>
+    <details id="advanced" style="margin-top:12px">
+      <summary style="cursor:pointer;color:var(--muted);font-size:12px">高级：排除规则与小窗判定</summary>
+      <div class="row" style="margin-top:10px">
+        <label class="fl">忽略标题包含</label>
+        <input type="text" class="search" id="ignoreTitles" placeholder="逗号分隔，如 WorkBuddy Cloud · 运行看板">
+      </div>
+      <div class="row">
+        <label class="fl">忽略命令行包含</label>
+        <input type="text" class="search" id="ignoreCmdlines" placeholder="逗号分隔，如 --user-data-dir=...wb-panel">
+      </div>
+      <div class="row">
+        <label class="fl">小窗面积阈值</label>
+        <input type="number" id="smallRatio" min="0" max="1" step="0.05" style="width:90px">
+        <label class="fl">小窗宽高上限</label>
+        <input type="number" id="smallW" min="100" style="width:90px"> ×
+        <input type="number" id="smallH" min="100" style="width:90px">
+      </div>
+    </details>
   </div>
 
   <div class="card" id="orphanCard">
@@ -217,19 +240,40 @@
 <div class="toast" id="toast"></div>
 
 <script>
+const TOKEN = new URLSearchParams(location.search).get("token") || "";
 let STATE = { monitors: [], apps: [], config: {}, orphans: [] };
 let ROWS = [];
+
+function api(path, opts = {}) {
+  opts.headers = Object.assign({ "X-AutoPlace-Token": TOKEN }, opts.headers || {});
+  return fetch(path, opts);
+}
 
 function monitorLabel(target) {
   if (target === "primary") return "主屏";
   if (target === "secondary") return "副屏";
-  return "默认";
+  if (target === "none") return "不干预";
+  if (target && target.startsWith("monitor:")) return "屏幕 " + target.slice(8);
+  if (target && target.startsWith("device:")) return target.slice(7);
+  return { left: "主屏左侧", right: "主屏右侧", top: "主屏上方", bottom: "主屏下方" }[target] || "默认";
+}
+
+function targetOptions(current) {
+  const opts = [
+    ["default", "默认"], ["primary", "主屏"], ["secondary", "副屏"], ["none", "不干预"],
+  ];
+  (STATE.monitors || []).forEach((m, i) => {
+    opts.push([`monitor:${i}`, `指定屏 ${i} · ${m.primary ? "主" : "副"} ${m.width}×${m.height}`]);
+  });
+  return opts.map(([v, label]) =>
+    `<option value="${esc(v)}"${v === current ? " selected" : ""}>${esc(label)}</option>`
+  ).join("");
 }
 
 function renderMonitors() {
   const el = document.getElementById("monitors");
   el.textContent = STATE.monitors
-    .map(m => `${m.primary ? "主屏" : "副屏"} ${m.width}×${m.height}`)
+    .map((m, i) => `${m.primary ? "主屏" : "副屏"}${i} ${m.width}×${m.height}`)
     .join("　|　");
 }
 
@@ -248,12 +292,7 @@ function rowHtml(a, i) {
       <div class="exe">${esc(exeLabel)}</div>
     </td>
     <td class="sel">
-      <select class="t" data-exe="${esc(a.exe)}">
-        <option value="default"${target === "default" ? " selected" : ""}>默认</option>
-        <option value="primary"${target === "primary" ? " selected" : ""}>主屏</option>
-        <option value="secondary"${target === "secondary" ? " selected" : ""}>副屏</option>
-        <option value="none"${target === "none" ? " selected" : ""}>不干预</option>
-      </select>
+      <select class="t" data-exe="${esc(a.exe)}">${targetOptions(target)}</select>
     </td>
     <td class="ti">
       <input class="tt" data-exe="${esc(a.exe)}" value="${esc(rule.title || "")}"
@@ -290,13 +329,28 @@ function renderRows() {
 }
 
 async function loadState() {
-  const r = await fetch("/api/state");
+  const r = await api("/api/state");
   STATE = await r.json();
-  document.getElementById("enabled").checked = !!STATE.config.enabled;
-  document.getElementById("defaultTarget").value =
-    STATE.config.default_target || "secondary";
-  document.getElementById("defaultMax").checked =
-    STATE.config.default_maximize !== false;
+  const cfg = STATE.config || {};
+  document.getElementById("enabled").checked = !!cfg.enabled;
+  const dt = document.getElementById("defaultTarget");
+  dt.querySelectorAll("option.dyn").forEach(o => o.remove());
+  (STATE.monitors || []).forEach((m, i) => {
+    const o = document.createElement("option");
+    o.className = "dyn";
+    o.value = "monitor:" + i;
+    o.textContent = `指定屏 ${i} · ${m.primary ? "主" : "副"} ${m.width}×${m.height}`;
+    dt.appendChild(o);
+  });
+  dt.value = cfg.default_target || "secondary";
+  document.getElementById("defaultMax").checked = cfg.default_maximize !== false;
+  document.getElementById("sweepPullback").checked = cfg.sweep_pullback !== false;
+  document.getElementById("ignoreTitles").value = (cfg.ignore_titles || []).join(", ");
+  document.getElementById("ignoreCmdlines").value = (cfg.ignore_cmdlines || []).join(", ");
+  document.getElementById("smallRatio").value = cfg.small_window_ratio == null ? 0.25 : cfg.small_window_ratio;
+  const sz = cfg.small_window_size || [520, 400];
+  document.getElementById("smallW").value = sz[0];
+  document.getElementById("smallH").value = sz[1];
   renderMonitors();
   renderRows();
   renderOrphans();
@@ -337,7 +391,7 @@ async function quickRule(key, target) {
   const rule = Object.assign({}, body.rules[key] || {});
   rule.target = target;
   body.rules[key] = rule;
-  const r = await fetch("/api/config", {
+  const r = await api("/api/config", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -369,10 +423,20 @@ function collect() {
     if (tv) rule.title = tv;
     rules[exe] = rule;
   });
+  const splitList = id => document.getElementById(id).value
+    .split(/[,，]/).map(s => s.trim()).filter(Boolean);
   return {
     enabled: document.getElementById("enabled").checked,
     default_target: document.getElementById("defaultTarget").value,
     default_maximize: document.getElementById("defaultMax").checked,
+    sweep_pullback: document.getElementById("sweepPullback").checked,
+    ignore_titles: splitList("ignoreTitles"),
+    ignore_cmdlines: splitList("ignoreCmdlines"),
+    small_window_ratio: Number(document.getElementById("smallRatio").value) || 0,
+    small_window_size: [
+      Number(document.getElementById("smallW").value) || 520,
+      Number(document.getElementById("smallH").value) || 400,
+    ],
     rules: rules,
   };
 }
@@ -383,7 +447,7 @@ function cssEsc(s) {
 
 async function save() {
   const body = collect();
-  const r = await fetch("/api/config", {
+  const r = await api("/api/config", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -399,7 +463,7 @@ async function save() {
 
 async function rescan() {
   toast("正在扫描…");
-  const r = await fetch("/api/rescan", { method: "POST" });
+  const r = await api("/api/rescan", { method: "POST" });
   const j = await r.json();
   STATE.apps = j.apps || [];
   renderRows();
@@ -424,7 +488,7 @@ loadState();
 setInterval(async () => {
   if (document.hidden) return;
   try {
-    const r = await fetch("/api/state");
+    const r = await api("/api/state");
     const s = await r.json();
     STATE.orphans = s.orphans || [];
     renderOrphans();

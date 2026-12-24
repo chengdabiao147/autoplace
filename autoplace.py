@@ -36,6 +36,7 @@ MENU_LOGS = "查看日志"
 MENU_TOGGLE = "启用自动定位"
 MENU_AUTOSTART = "开机自启"
 MENU_ADMIN = "以管理员身份重启"
+MENU_CLEAR_MOVED = "清除手动位置记忆"
 MENU_QUIT = "退出"
 
 # 保活相关文件，统一放在 %LOCALAPPDATA%\AutoPlace，不污染项目目录
@@ -43,6 +44,7 @@ DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or BASE, "AutoPlace")
 # 配置也放这里：装在 Program Files 时程序目录不可写，换目录/更新版本也会丢规则
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 LEGACY_CONFIG_FILE = os.path.join(BASE, "config.json")   # 旧版位置，仅用于迁移
+USER_MOVED_FILE = os.path.join(DATA_DIR, "user_moved.json")  # 用户手动拖过的窗口，跨重启记忆
 ALIVE_MAIN = os.path.join(DATA_DIR, "autoplace.alive")    # 主进程心跳
 ALIVE_DOG = os.path.join(DATA_DIR, "watchdog.alive")      # 看护心跳
 MAIN_PID = os.path.join(DATA_DIR, "main.pid")
@@ -89,6 +91,11 @@ DEFAULT_CONFIG = {
     "default_maximize": False,
     "rules": {},
     "ignore_exe": DEFAULT_IGNORE,
+    "ignore_titles": [],       # 标题包含这些文字的窗口完全不接管（如别的窗口工具管的窗口）
+    "ignore_cmdlines": [],     # 命令行包含这些文字的进程完全不接管（如 Edge 指定 profile）
+    "sweep_pullback": True,    # 巡检是否把被外部工具移走的窗口拉回；False = 只管新窗口
+    "small_window_ratio": 0.25,        # 小窗面积阈值（占目标屏工作区）
+    "small_window_size": [520, 400],   # 低于此宽高也按小窗处理（照顾 4K 屏）
     "recheck_ms": [300, 900],
     "autostart": False,
 }
@@ -234,6 +241,7 @@ def load_config():
     cfg = dict(DEFAULT_CONFIG)
     cfg["rules"] = {}
     cfg["ignore_exe"] = list(DEFAULT_IGNORE)
+    cfg["small_window_size"] = list(DEFAULT_CONFIG["small_window_size"])
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             data = json.load(f)
@@ -242,6 +250,17 @@ def load_config():
                 cfg["rules"] = v
             elif k == "ignore_exe" and isinstance(v, list):
                 cfg["ignore_exe"] = v
+            elif k in ("ignore_titles", "ignore_cmdlines") and isinstance(v, list):
+                cfg[k] = [str(x) for x in v if x]
+            elif k == "sweep_pullback" and isinstance(v, bool):
+                cfg[k] = v
+            elif k == "small_window_ratio" and isinstance(v, (int, float)):
+                cfg[k] = max(0.0, min(1.0, float(v)))
+            elif k == "small_window_size" and isinstance(v, list) and len(v) == 2:
+                try:
+                    cfg[k] = [max(100, int(v[0])), max(100, int(v[1]))]
+                except (TypeError, ValueError):
+                    pass
             elif k in DEFAULT_CONFIG:
                 cfg[k] = v
     except FileNotFoundError:
@@ -511,6 +530,9 @@ class Engine:
         self.ignore_hwnds = set()    # 设置窗口等，不参与定位
         self.seen = set()            # (hwnd, pid) 处理过的窗口，仅用于巡检去重
         self.user_moved = set()      # (hwnd, pid) 用户亲手拖过/缩放过，绝不回拉
+        self.user_moved_keys = set() # "exe|title" 持久化版本，重启后仍尊重用户意图
+        self.unmovable_exes = {}     # exe -> (ts, 原因)，提权失败按 exe 静默跳过，避免刷屏
+        self._load_user_moved()
         self.last_rect = {}          # (hwnd, pid) -> rect，用于识别「登录后界面变大」
         self.sweep_done = False      # 开机补扫是否已执行
         self.last_sweep = 0.0
@@ -536,6 +558,67 @@ class Engine:
             self.monitors_ts = now
         return self.monitors
 
+    # ---------------- 用户意图持久化（exe + 标题，不依赖 hwnd）
+
+    @staticmethod
+    def _intent_key(hwnd, pid):
+        path = winapi.process_path(pid) or ""
+        exe = (path.rsplit("\\", 1)[-1] or "").lower()
+        if not exe:
+            return None
+        buf = ctypes.create_unicode_buffer(512)
+        winapi.user32.GetWindowTextW(int(hwnd), buf, 512)
+        title = buf.value.strip().lower()
+        return exe + "|" + title
+
+    def _load_user_moved(self):
+        try:
+            with open(USER_MOVED_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            cutoff = time.time() - 30 * 86400
+            items = data.get("items", []) if isinstance(data, dict) else []
+            self.user_moved_keys = {
+                str(x["key"]) for x in items
+                if isinstance(x, dict) and x.get("key") and x.get("ts", 0) > cutoff
+            }
+        except (OSError, ValueError):
+            self.user_moved_keys = set()
+
+    def _save_user_moved(self):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            now = time.time()
+            items = [{"key": k, "ts": now} for k in self.user_moved_keys]
+            items = sorted(items, key=lambda x: -x["ts"])[:200]
+            tmp = USER_MOVED_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"items": items}, f, ensure_ascii=False)
+            os.replace(tmp, USER_MOVED_FILE)
+        except OSError:
+            pass
+
+    def clear_user_moved(self):
+        self.user_moved.clear()
+        self.user_moved_keys.clear()
+        try:
+            os.remove(USER_MOVED_FILE)
+        except OSError:
+            pass
+
+    # ---------------- 目标屏解析
+
+    @staticmethod
+    def valid_target(target):
+        if target in ("primary", "secondary", "none", "left", "right", "top", "bottom"):
+            return True
+        if isinstance(target, str):
+            t = target.strip().lower()
+            if t.startswith("monitor:") and t[8:].isdigit():
+                return True
+            if t.startswith("device:"):
+                return True
+        return False
+
     def pick_monitor(self, target):
         mons = self.get_monitors()
         if not mons:
@@ -545,22 +628,58 @@ class Engine:
                 if m["primary"]:
                     return m
             return mons[0]
-        # secondary：优先非主屏中最靠左的那块
-        non_primary = [m for m in mons if not m["primary"]]
-        if non_primary:
-            return non_primary[0]
+        if target == "secondary":
+            # 优先非主屏中最靠左的那块（兼容原有行为）
+            non_primary = [m for m in mons if not m["primary"]]
+            return non_primary[0] if non_primary else None
+        if not isinstance(target, str):
+            return None
+        t = target.strip().lower()
+        if t.startswith("monitor:"):
+            try:
+                idx = int(t.split(":", 1)[1])
+            except ValueError:
+                return None
+            for m in mons:
+                if m["index"] == idx:
+                    return m
+            return None
+        if t.startswith("device:"):
+            dev = t[7:].strip()
+            for m in mons:
+                if m["device"].lower() == dev.lower():
+                    return m
+            return None
+        # 相对主屏方位：left / right / top / bottom
+        prim = next((m for m in mons if m["primary"]), mons[0])
+        px1, py1, px2, py2 = prim["rect"]
+        if t == "left":
+            cands = [m for m in mons if m["rect"][2] <= px1]
+            return max(cands, key=lambda m: m["rect"][2]) if cands else None
+        if t == "right":
+            cands = [m for m in mons if m["rect"][0] >= px2]
+            return min(cands, key=lambda m: m["rect"][0]) if cands else None
+        if t == "top":
+            cands = [m for m in mons if m["rect"][3] <= py1]
+            return max(cands, key=lambda m: m["rect"][3]) if cands else None
+        if t == "bottom":
+            cands = [m for m in mons if m["rect"][1] >= py2]
+            return min(cands, key=lambda m: m["rect"][1]) if cands else None
         return None
 
     # ---------------- 补扫与巡检
 
-    def sweep(self, initial=False):
+    def sweep(self, initial=False, pullback=None):
         """枚举现存顶层窗口，按规则补位。
 
         initial=True：开机补扫，无差别处理钩子生效前就已存在的窗口。
         否则跳过用户亲手拖过的窗口，其余全部复查一遍——已经就位的会被
-        _apply 的 already 判断放过，漂移出去的则被拉回来。旧版「处理过就
-        永不再看」会把登录后自己抢回位置的窗口永久放过。
+        _apply 的 already 判断放过，漂移出去的则被拉回来。
+        pullback=False（sweep_pullback 开关）：只处理从未见过的新窗口，
+        不把被别的窗口工具或系统快捷键移走的窗口拽回来。
         """
+        if pullback is None:
+            pullback = bool(self.cfg.get("sweep_pullback", True))
         moved = 0
         alive = set()
         try:
@@ -575,7 +694,9 @@ class Engine:
                 continue
             key = (hwnd, int(w.get("pid") or 0))
             alive.add(key)
-            if not initial and key in self.user_moved:
+            # 手动拖过的窗口不碰；关闭巡检纠偏时，只处理没见过的新窗口
+            if not initial and (key in self.user_moved or
+                                (not pullback and key in self.seen)):
                 continue
             self._apply(hwnd, 0)
             if self._last_moved:
@@ -617,9 +738,14 @@ class Engine:
         self.q.put((hwnd, 0, 0.0))
 
     def on_user_move(self, hwnd):
-        """用户拖动/缩放结束：标记意图，重启后也不再回拉。"""
+        """用户拖动/缩放结束：标记意图并落盘，重启后也不再回拉。"""
         hwnd = int(hwnd)
-        self.user_moved.add((hwnd, self._pid_of(hwnd)))
+        pid = self._pid_of(hwnd)
+        self.user_moved.add((hwnd, pid))
+        key = self._intent_key(hwnd, pid)
+        if key and key not in self.user_moved_keys:
+            self.user_moved_keys.add(key)
+            self._save_user_moved()
 
     def start_worker(self):
         threading.Thread(target=self._worker, name="autoplace-engine",
@@ -633,6 +759,11 @@ class Engine:
                 hwnd = None
 
             now = time.time()
+            if hwnd == "__sweep__":
+                # 配置保存后立刻重排现存窗口，不用等 60 秒巡检
+                self.seen.clear()
+                self.sweep()
+                continue
             if hwnd is not None:
                 if delay > 0:
                     self.delayed.append((now + delay, hwnd, attempt))
@@ -702,6 +833,10 @@ class Engine:
             exe = (path.rsplit("\\", 1)[-1] or "").lower()
             if not exe:
                 return
+            # 提权窗口移动必然失败：30 分钟内按 exe 静默跳过，不刷日志也不反复调 API
+            bad = self.unmovable_exes.get(exe)
+            if bad and time.time() - bad[0] < 1800:
+                return
 
             # UWP/商店应用：窗口进程常是 ApplicationFrameHost.exe，按 exe 名
             # 永远对不上，而且它一般在 ignore_exe 里。所以先拿窗口 AUMID，
@@ -742,17 +877,43 @@ class Engine:
             title_raw = tbuf.value
             title = title_raw.lower()
 
+            # 标题黑名单：别的窗口工具（如 wb-panel）管着的窗口，完全不接管
+            if any(t and t.lower() in title for t in self.cfg.get("ignore_titles", [])):
+                return
+            # 命令行黑名单：按 Edge profile / 启动参数排除特定实例
+            ignore_cmds = [c.lower() for c in self.cfg.get("ignore_cmdlines", []) if c]
+            cmdline = None
+            if ignore_cmds:
+                cmdline = (winapi.process_cmdline(pid.value) or "").lower()
+                if any(c in cmdline for c in ignore_cmds):
+                    return
+            # 用户手动拖过的窗口（跨重启记忆）：按 exe + 标题匹配，不再自动拉回
+            if (exe + "|" + title) in self.user_moved_keys or \
+                    (exe + "|") in self.user_moved_keys:
+                return
+
             # 同一 exe 可以有多条规则（config.json 里写成数组），按顺序取第一条
-            # 标题命中的；没写 title 的规则视为通配。
+            # 标题/命令行/路径都命中的；没写条件的规则视为通配。
             rule = {}
             for cand in candidates:
                 want = str(cand.get("title") or "").strip().lower()
                 if want and want not in title:
                     continue
+                want_cmd = str(cand.get("cmdline") or "").strip().lower()
+                if want_cmd:
+                    if cmdline is None:
+                        cmdline = (winapi.process_cmdline(pid.value) or "").lower()
+                    if want_cmd not in cmdline:
+                        continue
+                want_path = str(cand.get("path") or "").strip().lower()
+                if want_path and want_path not in (path or "").lower():
+                    continue
                 rule = cand
                 break
             rule = {k.lower(): v for k, v in rule.items()}
             target = rule.get("target") or self.cfg.get("default_target", "none")
+            if not self.valid_target(target):
+                return
 
             # 没配规则、直接吃默认值的窗口进程，记下来给设置页提示用。
             # 典型：用户给「雷神加速器」选了屏，实际窗口是 leigod.exe。
@@ -787,9 +948,18 @@ class Engine:
             rect = winapi.window_rect(hwnd)
             mon_w = mon["work"][2] - mon["work"][0]
             mon_h = mon["work"][3] - mon["work"][1]
-            # 小窗口（登录框、确认对话框）占屏不到 1/4：只挪位置，不撑满、不最大化
-            small = bool(rect and mon_w and mon_h and
-                         (rect[2] - rect[0]) * (rect[3] - rect[1]) < mon_w * mon_h * 0.25)
+            # 小窗口（登录框、确认对话框）只挪位置不撑满：
+            # 面积比例 + 绝对宽高双判定，4K 屏也能正确识别登录框；规则可显式覆盖。
+            small_override = rule.get("small_window")
+            if small_override is not None:
+                small = bool(small_override)
+            else:
+                ratio = self.cfg.get("small_window_ratio", 0.25)
+                min_w, min_h = self.cfg.get("small_window_size", [520, 400])
+                w = (rect[2] - rect[0]) if rect else 0
+                h = (rect[3] - rect[1]) if rect else 0
+                small = bool(rect and mon_w and mon_h and (
+                    (w < min_w and h < min_h) or w * h < mon_w * mon_h * ratio))
             if small and not user32.IsZoomed(hwnd):
                 maximize = False
 
@@ -870,15 +1040,24 @@ class Engine:
         return out
 
     def _log_move_fail(self, hwnd, pid, exe):
-        """移动失败的日志：同一个窗口同一错误码，10 分钟内只记一次。"""
+        """移动失败的日志：按窗口去重；提权失败按 exe 静默跳过 30 分钟。"""
         code = winapi.last_move_error()
         now = time.time()
-        prev = self._move_fail.get(hwnd)
-        if prev and now - prev[0] < 600 and prev[1] == code:
-            return
-        if len(self._move_fail) > 300:
-            self._move_fail.clear()
-        self._move_fail[hwnd] = (now, code)
+        elevated = (code == 5 and winapi.is_elevated_process(pid)
+                    and not winapi.self_elevated())
+        if elevated:
+            # 同一个提权程序重开多少次也只报一次，避免日志被游戏/加速器刷爆
+            prev = self.unmovable_exes.get(exe)
+            if prev and now - prev[0] < 1800:
+                return
+            self.unmovable_exes[exe] = (now, "elevated")
+        else:
+            prev = self._move_fail.get(hwnd)
+            if prev and now - prev[0] < 600 and prev[1] == code:
+                return
+            if len(self._move_fail) > 300:
+                self._move_fail.clear()
+            self._move_fail[hwnd] = (now, code)
 
         if code == 5:
             if winapi.is_elevated_process(pid) and not winapi.self_elevated():
@@ -915,15 +1094,34 @@ class Engine:
         cfg = self.cfg
         if "enabled" in data:
             cfg["enabled"] = bool(data["enabled"])
-        if "default_target" in data and data["default_target"] in (
-                "primary", "secondary", "none"):
+        if "default_target" in data and self.valid_target(data["default_target"]):
             cfg["default_target"] = data["default_target"]
         if "default_maximize" in data:
             cfg["default_maximize"] = bool(data["default_maximize"])
+        if isinstance(data.get("ignore_titles"), list):
+            cfg["ignore_titles"] = [str(x) for x in data["ignore_titles"] if x]
+        if isinstance(data.get("ignore_cmdlines"), list):
+            cfg["ignore_cmdlines"] = [str(x) for x in data["ignore_cmdlines"] if x]
+        if isinstance(data.get("sweep_pullback"), bool):
+            cfg["sweep_pullback"] = data["sweep_pullback"]
+        if isinstance(data.get("small_window_ratio"), (int, float)):
+            cfg["small_window_ratio"] = max(0.0, min(1.0, float(data["small_window_ratio"])))
+        if isinstance(data.get("small_window_size"), list) and len(data["small_window_size"]) == 2:
+            try:
+                cfg["small_window_size"] = [max(100, int(data["small_window_size"][0])),
+                                            max(100, int(data["small_window_size"][1]))]
+            except (TypeError, ValueError):
+                pass
         if isinstance(data.get("rules"), dict):
             cfg["rules"] = data["rules"]
             log(f"规则已更新：{len(cfg['rules'])} 项")
-        return save_config(cfg)
+        ok = save_config(cfg)
+        if ok:
+            # 保存后立刻重排一次现存窗口，并清掉提权/去抖缓存
+            self.unmovable_exes.clear()
+            self.recent.clear()
+            self.q.put(("__sweep__", 0, 0.0))
+        return ok
 
 
 # ---------------------------------------------------------------- 程序主体
@@ -1008,6 +1206,7 @@ class App:
                 ("-", None),
                 (MENU_SETTINGS, None),
                 (MENU_RESET, None),
+                (MENU_CLEAR_MOVED, None),
                 (MENU_LOGS, None),
                 ("-", None),
                 (MENU_TOGGLE, bool(self.engine.cfg.get("enabled"))),
@@ -1031,6 +1230,10 @@ class App:
             self.engine.cfg = load_config()
             self.refresh_tip()
             log("配置已重新载入")
+        elif label == MENU_CLEAR_MOVED:
+            self.engine.clear_user_moved()
+            self.engine.q.put(("__sweep__", 0, 0.0))
+            log("已清除手动位置记忆，窗口将按规则重新归位")
         elif label == MENU_LOGS:
             self.open_logs()
         elif label == MENU_TOGGLE:
@@ -1096,7 +1299,7 @@ class App:
             log(f"设置服务启动失败：{e!r}")
             return
 
-        url = self.server.url
+        url = self.server.url + "?token=" + self.server.token
         browser = find_browser()
         if not browser:
             log("未找到 Edge/Chrome，请手动打开 " + url)

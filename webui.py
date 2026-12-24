@@ -5,8 +5,10 @@
 
 import json
 import os
+import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 UI_FILE = os.path.join(BASE, "ui.html")
@@ -19,9 +21,18 @@ class _Handler(BaseHTTPRequestHandler):
     get_state = None
     apply_config = None
     rescan = None
+    token = ""
 
     def log_message(self, fmt, *args):
         pass  # 不往控制台刷日志
+
+    def _authorized(self):
+        """只放行带了本次随机令牌的请求，防止本机任意进程改配置。"""
+        if not self.token:
+            return True
+        q = parse_qs(urlparse(self.path).query).get("token", [""])[0]
+        return (q == self.token or
+                self.headers.get("X-AutoPlace-Token") == self.token)
 
     def _send(self, code, body, ctype="application/json; charset=utf-8"):
         if isinstance(body, str):
@@ -40,6 +51,9 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False))
 
     def do_GET(self):
+        if not self._authorized():
+            self._send(403, "forbidden", "text/plain; charset=utf-8")
+            return
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             try:
@@ -65,6 +79,9 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(404, "not found", "text/plain")
 
     def do_POST(self):
+        if not self._authorized():
+            self._send(403, "forbidden", "text/plain; charset=utf-8")
+            return
         path = self.path.split("?")[0]
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
@@ -99,6 +116,7 @@ class SettingsServer:
         self._rescan = rescan
         self.httpd = None
         self.port = 0
+        self.token = ""
         self._thread = None
 
     def start(self):
@@ -106,7 +124,9 @@ class SettingsServer:
         if self.httpd:
             return self.port
 
+        self.token = secrets.token_urlsafe(24)
         handler = type("Handler", (_Handler,), {
+            "token": self.token,
             "get_state": staticmethod(lambda: self._get_state()),
             "apply_config": staticmethod(lambda d: self._apply(d)),
             "rescan": staticmethod(lambda: self._rescan()),

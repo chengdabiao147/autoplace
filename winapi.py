@@ -481,6 +481,47 @@ def process_path(pid):
         kernel32.CloseHandle(h)
 
 
+class UNICODE_STRING(Structure):
+    _fields_ = [("Length", wintypes.USHORT),
+                ("MaximumLength", wintypes.USHORT),
+                ("Buffer", c_void_p)]
+
+
+def process_cmdline(pid):
+    """取进程命令行，用来区分同一 exe 的不同实例（如 Edge 的不同 profile）。
+
+    只读查询，权限不足或系统版本不支持时返回空串，不影响定位主流程。
+    """
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return ""
+    try:
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtQueryInformationProcess.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, c_void_p,
+            ctypes.c_ulong, POINTER(ctypes.c_ulong)]
+        ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+        size = ctypes.c_ulong(4096)
+        buf = ctypes.create_string_buffer(size.value)
+        # 60 = ProcessCommandLineInformation
+        st = ntdll.NtQueryInformationProcess(h, 60, buf, size, byref(size))
+        if st != 0:
+            if not (4096 < size.value < 65536):
+                return ""
+            buf = ctypes.create_string_buffer(size.value)
+            st = ntdll.NtQueryInformationProcess(h, 60, buf, size, byref(size))
+            if st != 0:
+                return ""
+        us = UNICODE_STRING.from_buffer(buf)
+        if not us.Buffer or not us.Length:
+            return ""
+        return ctypes.wstring_at(us.Buffer, us.Length // 2)
+    except Exception:
+        return ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
 def is_elevated_process(pid):
     """该进程是否以提升权限（管理员）运行。
 
