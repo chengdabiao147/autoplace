@@ -290,7 +290,6 @@ def main():
               % (m["index"], m["device"], m["primary"], m["work"], m["w"], m["h"]))
     print("兜底目标=%s  规则数=%d\n" % (default_target, len(cfg.get("rules", {}))))
 
-    cases = CASES
     if args.only:
         keys = [k.lower() for k in args.only]
         cases = [c for c in cases if any(k in c[0].lower() or k in c[1].lower() for k in keys)]
