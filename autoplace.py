@@ -2342,6 +2342,7 @@ class App:
         self._settings_lock = threading.Lock()
         self._settings_launching = False   # 正在启动设置页（连点只认一次，慢机也不双开）
         self._hb_stop = threading.Event()
+        self._tray_error = ""          # 非空时托盘图标显示异常橙色，并写明原因
         if not self.tray.icon_ok:
             event("托盘图标注册失败（err=%s），只能靠开机自启再加一次" % self.tray.icon_err)
 
@@ -2583,8 +2584,13 @@ class App:
             self.open_settings()
 
     def refresh_tip(self):
-        on = self.engine.cfg.get("enabled")
-        self.tray.set_tip("AutoPlace " + ("运行中" if on else "已暂停"))
+        """按当前状态刷新托盘图标与提示：暂停=灰，异常=橙，正常=品牌蓝。"""
+        if not self.engine.cfg.get("enabled"):
+            self.tray.set_state("paused", "AutoPlace 已暂停")
+        elif getattr(self, "_tray_error", ""):
+            self.tray.set_state("error", "AutoPlace 异常：" + self._tray_error)
+        else:
+            self.tray.set_state("running", "AutoPlace 运行中")
 
     def restart_as_admin(self, from_http=False):
         """发起管理员重启：先起提权实例，再退自己（新实例会等锁，不会降级成值守）。
@@ -2825,10 +2831,14 @@ class App:
 
     def start(self):
         self.engine.start_worker()
+        errs = []
         if not self.hook.install():
             log("窗口事件钩子安装失败，自动定位可能不生效")
+            errs.append("窗口事件监听失败")
         if not self.move_hook.install():
             log("用户拖动钩子安装失败，手动拖走的窗口可能被拉回")
+            errs.append("拖动监听失败")
+        self._tray_error = "、".join(errs)
         if self.engine.cfg.get("autostart", False):
             set_autostart(True)          # 幂等刷新，保证自启命令跟当前启动方式一致
         if "--debug" not in sys.argv and "--no-watchdog" not in sys.argv:

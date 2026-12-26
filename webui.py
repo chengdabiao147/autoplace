@@ -62,10 +62,19 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False))
 
     def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/favicon.ico":
+            # 图标不含任何用户信息，且浏览器请求 favicon 不会带 ?token=，
+            # 所以必须在鉴权之前放行，否则页面只能显示浏览器默认的“地球”图标。
+            try:
+                with open(os.path.join(BASE, "icon.ico"), "rb") as f:
+                    self._send(200, f.read(), "image/x-icon")
+            except OSError:
+                self._send(204, b"")
+            return
         if not self._authorized():
             self._send(403, "forbidden", "text/plain; charset=utf-8")
             return
-        path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             try:
                 with open(UI_FILE, "rb") as f:
@@ -109,13 +118,6 @@ class _Handler(BaseHTTPRequestHandler):
                 })
             except Exception as e:
                 self._json({"error": str(e)}, 500)
-            return
-        if path == "/favicon.ico":
-            try:
-                with open(os.path.join(BASE, "icon.ico"), "rb") as f:
-                    self._send(200, f.read(), "image/x-icon")
-            except OSError:
-                self._send(204, b"")
             return
         self._send(404, "not found", "text/plain")
 

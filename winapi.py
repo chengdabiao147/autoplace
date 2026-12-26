@@ -1266,8 +1266,15 @@ def default_icon():
     return user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
 
 
-# icon.ico 与 winapi.py 同目录；找不到就回退自绘方块
-ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
+# 图标与 winapi.py 同目录；找不到就回退自绘方块
+# running=品牌蓝（运行中）/ paused=灰（已暂停）/ error=橙红（异常）
+ICON_DIR = os.path.dirname(os.path.abspath(__file__))
+ICON_FILE = os.path.join(ICON_DIR, "icon.ico")
+ICON_STATE_FILES = {
+    "running": ICON_FILE,
+    "paused": os.path.join(ICON_DIR, "icon-paused.ico"),
+    "error": os.path.join(ICON_DIR, "icon-error.ico"),
+}
 IMAGE_ICON = 1
 LR_LOADFROMFILE = 0x0010
 SM_CXSMICON = 49
@@ -1312,6 +1319,9 @@ class Tray:
         self._wndproc = WNDPROC(self._proc)   # 必须保住引用
         self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
         self.icon = load_icon_file() or make_solid_icon() or default_icon()
+        self._state_icons = {"running": self.icon}
+        self.state = "running"
+        self._last_tip = tooltip
         self.alive = True
         self._build_window()
         self.icon_ok, self.icon_err = self._add_icon(tooltip)
@@ -1339,7 +1349,7 @@ class Tray:
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         nid.uCallbackMessage = WM_TRAY
         nid.hIcon = self.icon
-        nid.szTip = tooltip[:120]
+        nid.szTip = (tooltip or self._last_tip or "")[:120]
         return nid
 
     def _add_icon(self, tooltip, retries=3):
@@ -1362,10 +1372,34 @@ class Tray:
         return False, ctypes.get_last_error()
 
     def set_tip(self, tooltip):
+        self._last_tip = tooltip
         if not self.hwnd:
             return
         nid = self._nic(tooltip)
         shell32.Shell_NotifyIconW(NIM_MODIFY, byref(nid))
+
+    def set_state(self, state, tooltip=None):
+        """切换托盘图标状态并更新悬停提示。
+
+        state: running（蓝）/ paused（灰）/ error（橙红）。图标文件缺失时保持原图标；
+        提示文字不传则沿用上一次的。托盘图标未注册成功时只记录状态，不抛异常。
+        """
+        if tooltip is not None:
+            self._last_tip = tooltip
+        state = state if state in ICON_STATE_FILES else "running"
+        if state not in self._state_icons:
+            self._state_icons[state] = load_icon_file(ICON_STATE_FILES[state])
+        h = self._state_icons.get(state)
+        if h:
+            self.state = state
+            self.icon = h
+        if not self.hwnd or not getattr(self, "icon_ok", False):
+            return
+        try:
+            nid = self._nic("")
+            shell32.Shell_NotifyIconW(NIM_MODIFY, byref(nid))
+        except Exception:
+            pass
 
     def notify(self, title, text, warning=False):
         """弹一次托盘气泡提示。失败不抛异常（图标没注册成功时直接放弃）。"""
@@ -1398,7 +1432,7 @@ class Tray:
                 return 0
             if msg == self.taskbar_created:
                 # Explorer 重启后图标会消失，必须重新注册
-                self.icon_ok, self.icon_err = self._add_icon("AutoPlace 运行中")
+                self.icon_ok, self.icon_err = self._add_icon(self._last_tip or "AutoPlace 运行中")
                 return 0
             if msg == WM_CLOSE:
                 self.stop()
