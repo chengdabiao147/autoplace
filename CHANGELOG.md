@@ -1,5 +1,47 @@
 # 变更说明
 
+## v1.4.0（未发布）· 规则引擎增强与稳定化
+
+### P0 修复与补强
+
+- **商店应用 AUMID 识别扩大**：不再只在窗口宿主为 `ApplicationFrameHost.exe` 时读取 AUMID；`WindowsApps` 路径进程、任意窗口（`SHGetPropertyStoreForWindow`）以及配置里存在 `uwp:` 规则时都会读取，Win11 由自身 exe 承载窗口的打包应用规则也能命中。
+- **启动器瞬退可回溯**：主循环每 2 秒采样一次进程表（`pid → ppid/exe`，保留 10 分钟）；祖先链匹配实时快照 + 历史合并，启动器已退出也能按用户配置的 exe 名命中。
+- **孤儿窗口一键采纳**：设置页「未配置程序」里最近打开但未命中规则的窗口新增「采纳」按钮，按所选目标屏立即写入规则。
+- **落位校验完整外框**：`move_to_workarea` / `move_to_rect` / `move_keep_size` 改为校验窗口四边是否完整落在目标区域内，未通过时补一次校正，仍失败如实返回 `False`（不再只看中心点，解决最大化越出工作区仍判成功的问题）。
+- **强制最大化 `force_max`**：规则字段 `force_max: true` 忽略小窗判定，按全屏/布局处理。
+- **保持尺寸居中 `layout: "keep"`**：只把窗口挪到目标屏中央，不改变尺寸。
+- **铺满整屏 `layout: "cover"`**：铺满整个显示器（含任务栏区域），不进入系统最大化状态。
+- **最小化还原不抢焦点**：`restore_noactivate()` 优先用 `SetWindowPlacement(SW_SHOWNOACTIVATE)`，失败才退回 `SW_RESTORE` 并把前台还给原窗口；同时挂上 `EVENT_SYSTEM_MINIMIZEEND` 事件钩子，还原后立即归位，不再只靠 60 秒巡检。
+- **心跳改单调计时**：心跳文件写开机单调毫秒数（`GetTickCount64`），值守/看护在检测到刚休眠恢复时会先重置基线，避免休眠后误判主进程卡死而接管。
+
+### P1 能力升级
+
+- **布局预设 `layout`**：`max` / `fill` / `keep` / `cover` / `left` / `right` / `top` / `bottom` / `topleft` / `topright` / `bottomleft` / `bottomright` / `custom`（配合 `rect: [x, y, w, h]`，支持像素或百分比字符串如 `"50%"`）。
+- **稳定显示器 ID**：`list_monitors()` 新增 `stable`（`mid:<哈希>`，由 EDID/设备接口 ID 计算），目标屏支持 `id:<stable>`，换接口导致 `\\.\DISPLAYn` 重排也能命中。
+- **目标缺失回退 `fallback`**：主目标屏不存在时回退到 `primary` / `secondary` 或其它合法目标。
+- **全屏判定增强**：除严格贴满整屏外，无标题栏且与显示器相交面积 ≥97% 的边框全屏也判为全屏；全屏判定在每次巡检/事件复检。
+- **规则引擎 v2**：
+  - `title` / `cmdline` / `path` 支持通配符 `* ? []`（仍为包含语义，如 `工作*台` 命中「我的工作台」）；
+  - 新增窗口类条件 `class`（包含或通配）；
+  - 新增全局规则键 `"*"`，作为规则兜底，排在具体规则之后；
+  - 单条规则可设 `enabled: false` 临时停用、`delay_ms` 延迟生效（≤10 秒）。
+- **隐藏窗口与虚拟桌面过滤**：`list_windows()` 与 `_apply` 跳过 DWM cloaked 窗口与其他虚拟桌面上的窗口。
+
+### P2 体验与运维
+
+- **规则诊断**：设置页「规则诊断」列出当前顶层窗口的命中结果、目标布局与全屏/豁免原因（`GET /api/diagnose`）。
+- **脱敏诊断包**：设置页「导出诊断包」下载 JSON（版本、显示器数量/分辨率、规则统计、条件字段名，不含路径/标题/程序名/事件正文）；`?full=1` 可导出完整信息（`GET /api/diagnostics`）。
+- **快捷动作与全局热键**：`Ctrl+Alt+1` 当前窗口→主屏、`Ctrl+Alt+2` →副屏、`Ctrl+Alt+3` 当前窗口最大化（被占用自动跳过）；托盘菜单新增对应项、「暂停 1 小时」、「撤销上次配置修改」。
+- **配置版本与撤销**：配置新增 `config_version`（当前 2，旧配置读入自动补齐并保留所有字段）；每次保存前压入 `config.history.json`（最多 10 份），托盘或 `POST /api/undo` 可撤销；设置页新增「撤销上次修改」。
+- **CI 打包**：`.github/workflows/tests.yml` 增加 `package` 任务，Windows runner 上用 PyInstaller 构建 `dist/AutoPlace-v*-win64.zip` 并上传 artifact。
+- **兼容性**：v1.3 及更早的 `config.json`（无新字段）可直接使用，`target` / `maximize` / `fullscreen` / `small_window` 等旧规则语义保持不变；新字段全部可选。
+- 版本号升为 `1.4.0`（`autoplace.py`、`tools/version_info.txt`、`webui.py` 的 `AutoPlace/1.4`）。
+
+### 未包含
+
+- 设置页仍依赖系统 Edge/Chrome（未内嵌 WebView2）；未做代码签名、安装器、winget 与自动更新。
+- 本轮只做了语法编译与逻辑单测，真实应用批量实测留待后续。
+
 ## 未发布 · 窗口不打扰：全屏窗口默认保护、最大化归位不抢焦点
 
 ### 1. 全屏窗口默认保护（规则字段 `fullscreen`）

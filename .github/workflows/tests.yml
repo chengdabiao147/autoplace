@@ -14,3 +14,19 @@ jobs:
           python-version: "3.11"
       - name: 纯逻辑单测
         run: python tools/test_logic.py
+
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 安装 PyInstaller
+        run: python -m pip install pyinstaller
+      - name: 打包 exe 与 zip
+        run: python tools/build_exe.py --zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoPlace-win64
+          path: dist/AutoPlace-v*-win64.zip

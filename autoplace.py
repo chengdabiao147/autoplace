@@ -10,6 +10,7 @@ MIT License. 零第三方依赖，只要求 Windows 10/11 + Python 3.9+。
 
 import copy
 import ctypes
+import fnmatch
 import json
 import os
 import queue
@@ -27,7 +28,8 @@ import scanner            # noqa: E402
 import webui              # noqa: E402
 import winapi             # noqa: E402
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
+CONFIG_VERSION = 2
 IS_FROZEN = bool(getattr(sys, "frozen", False))   # PyInstaller 打包版
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -41,6 +43,11 @@ MENU_TOGGLE = "启用自动定位"
 MENU_AUTOSTART = "开机自启"
 MENU_ADMIN = "以管理员身份重启"
 MENU_CLEAR_MOVED = "清除手动位置记忆"
+MENU_FG_PRIMARY = "当前窗口 → 主屏"
+MENU_FG_SECONDARY = "当前窗口 → 副屏"
+MENU_FG_MAX = "当前窗口最大化"
+MENU_PAUSE_1H = "暂停 1 小时"
+MENU_UNDO = "撤销上次配置修改"
 MENU_QUIT = "退出"
 
 # 保活相关文件，统一放在 %LOCALAPPDATA%\AutoPlace，不污染项目目录
@@ -57,6 +64,7 @@ DISABLED_FLAG = os.path.join(DATA_DIR, "disabled.flag")    # 存在 = 用户主�
 EVENTS_LOG = os.path.join(DATA_DIR, "events.log")
 ADMIN_TIP_FLAG = os.path.join(DATA_DIR, "admin_tip.flag")  # 已提示过「普通权限无法移动提权窗口」
 GUIDE_FLAG = os.path.join(DATA_DIR, "guide.flag")          # 已做过首次启动引导（打开设置页 + 托盘气泡）
+CONFIG_HISTORY_FILE = os.path.join(DATA_DIR, "config.history.json")  # 最近几次配置快照，用于撤销
 
 HEARTBEAT_SEC = 10
 GUARD_SEC = 15
@@ -101,6 +109,7 @@ DEFAULT_IGNORE = [
 ]
 
 DEFAULT_CONFIG = {
+    "config_version": CONFIG_VERSION,
     "enabled": True,
     # 兜底值取最保守的一套：配置文件损坏/手改出错时回落到这里，
     # 不能出现"悄悄开自启 + 接管全桌面"这种像流氓软件的行为。
@@ -172,17 +181,36 @@ def read_recent_events(limit=15, path=None, max_bytes=64 * 1024):
 
 
 def _touch(path):
+    """写心跳：存单调开机毫秒数（不受系统时间调整影响，休眠误判由接收入口兜底）。"""
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
-            f.write(str(int(time.time())))
+            f.write(str(winapi.ticks_ms()))
     except OSError:
         pass
 
 
-def _age(path):
+def _read_tick(path):
     try:
-        return time.time() - os.path.getmtime(path)
+        with open(path, encoding="utf-8") as f:
+            return int((f.read() or "").strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def _age(path):
+    """心跳距今秒数：优先按单调毫秒值算，读不到再退回文件 mtime。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            v = int((f.read() or "").strip() or 0)
+        if v > 0:
+            age = (winapi.ticks_ms() - v) / 1000.0
+            if 0 <= age < 86400 * 7:
+                return age
+    except (OSError, ValueError):
+        pass
+    try:
+        return max(0.0, time.time() - os.path.getmtime(path))
     except OSError:
         return 1e9
 
@@ -262,6 +290,13 @@ def spawn_standby():
 
 # ---------------------------------------------------------------- 配置
 
+LAYOUTS = {
+    "max", "fill", "keep", "cover", "custom",
+    "left", "right", "top", "bottom",
+    "topleft", "topright", "bottomleft", "bottomright",
+}
+
+
 def _valid_target(target):
     if target in ("primary", "secondary", "none", "left", "right", "top", "bottom"):
         return True
@@ -270,6 +305,8 @@ def _valid_target(target):
         if t.startswith("monitor:") and t[8:].isdigit():
             return True
         if t.startswith("device:") and len(t) > 7:
+            return True
+        if t.startswith("id:") and len(t) > 3:
             return True
     return False
 
@@ -289,6 +326,41 @@ def _default_config():
     return cfg
 
 
+def _clean_rect(raw):
+    """自定义布局 rect：[x, y, w, h]，数字（像素）或 "50%" 字符串；非法返回 None。"""
+    if not isinstance(raw, list) or len(raw) != 4:
+        return None
+    out = []
+    for v in raw:
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, (int, float)):
+            if v < 0:
+                return None
+            out.append(int(round(v)))
+        elif isinstance(v, str):
+            s = v.strip()
+            if s.endswith("%"):
+                try:
+                    pct = float(s[:-1])
+                except ValueError:
+                    return None
+                if pct < 0 or pct > 200:
+                    return None
+                out.append(str(int(round(pct))) + "%" if pct == int(pct) else str(pct) + "%")
+            else:
+                try:
+                    num = float(s)
+                except ValueError:
+                    return None
+                if num < 0:
+                    return None
+                out.append(int(round(num)))
+        else:
+            return None
+    return out
+
+
 def _clean_rule(d):
     r = {str(a).lower(): b for a, b in d.items()}
     t = r.get("target")
@@ -306,6 +378,51 @@ def _clean_rule(d):
             r["fullscreen"] = fs
         else:
             r.pop("fullscreen", None)
+    # ---- v1.4 新增字段；旧规则没有这些字段，保持原语义不受影响 ----
+    if "layout" in r:
+        lay = r.get("layout")
+        lay = lay.strip().lower() if isinstance(lay, str) else ""
+        if lay in LAYOUTS:
+            r["layout"] = lay
+        else:
+            r.pop("layout", None)
+    if "rect" in r:
+        rc = _clean_rect(r.get("rect"))
+        if rc is not None:
+            r["rect"] = rc
+        else:
+            r.pop("rect", None)
+    if "class" in r or "window_class" in r:
+        wc = r.pop("window_class", None) or r.get("class")
+        wc = str(wc).strip() if isinstance(wc, str) else ""
+        if wc:
+            r["class"] = wc
+        else:
+            r.pop("class", None)
+    if "enabled" in r:
+        r["enabled"] = bool(r.get("enabled"))
+        if r["enabled"]:
+            r.pop("enabled", None)      # 默认就是启用，不写多余字段
+    if "delay_ms" in r:
+        try:
+            dm = int(r.get("delay_ms") or 0)
+        except (TypeError, ValueError):
+            dm = 0
+        if 0 < dm <= 10000:
+            r["delay_ms"] = dm
+        else:
+            r.pop("delay_ms", None)
+    if "force_max" in r:
+        r["force_max"] = bool(r.get("force_max"))
+        if not r["force_max"]:
+            r.pop("force_max", None)
+    if "fallback" in r:
+        fb = r.get("fallback")
+        fb = fb.strip().lower() if isinstance(fb, str) else ""
+        if fb in ("primary", "secondary") or _valid_target(fb):
+            r["fallback"] = fb
+        else:
+            r.pop("fallback", None)
     return r
 
 
@@ -414,9 +531,9 @@ def load_config():
 
 # 配置文件里认得的字段（用于判断导入的 JSON 是不是 AutoPlace 配置）
 CONFIG_KEYS = (
-    "enabled", "default_target", "default_maximize", "rules", "ignore_exe",
-    "hidden_exe", "scan_dirs", "monitor_names", "ignore_titles", "ignore_cmdlines",
-    "sweep_pullback", "small_window_ratio", "small_window_size",
+    "config_version", "enabled", "default_target", "default_maximize", "rules",
+    "ignore_exe", "hidden_exe", "scan_dirs", "monitor_names", "ignore_titles",
+    "ignore_cmdlines", "sweep_pullback", "small_window_ratio", "small_window_size",
     "recheck_ms", "autostart",
 )
 
@@ -450,6 +567,12 @@ def _merge_config(cfg, data):
     for k in ("enabled", "default_maximize", "sweep_pullback", "autostart"):
         if isinstance(data.get(k), bool):
             cfg[k] = data[k]
+    # 旧配置没有 config_version：读入后统一标记为当前版本，其余字段全部保留
+    cv = data.get("config_version")
+    if isinstance(cv, int) and not isinstance(cv, bool) and cv > 0:
+        cfg["config_version"] = cv
+    else:
+        cfg["config_version"] = CONFIG_VERSION
     if isinstance(data.get("default_target"), str):
         t = data["default_target"].strip().lower()
         if _valid_target(t):
@@ -883,6 +1006,12 @@ def pick_monitor_from(mons, target):
             if m["device"].lower() == dev.lower():
                 return m
         return None
+    if t.startswith("id:"):
+        sid = t[3:].strip()
+        for m in mons:
+            if (m.get("stable") or "").lower() == sid:
+                return m
+        return None
     # 相对主屏方位：left / right / top / bottom
     prim = next((m for m in mons if m["primary"]), mons[0])
     px1, py1, px2, py2 = prim["rect"]
@@ -919,33 +1048,100 @@ def match_ancestor_rule(rules, exe, ancestors):
     return None, []
 
 
-def match_rule(candidates, title, path="", cmdline_getter=None):
-    """从候选规则里取第一条命中标题/命令行/路径的规则，返回字段名小写化的副本。
+def _cond_match(want, actual):
+    """条件匹配：含 * ? [ 时按通配符（fnmatch），否则为不区分大小写的包含。"""
+    if not want:
+        return True
+    if any(ch in want for ch in "*?["):
+        # 通配符仍是「包含」语义：工作*台 命中「我的工作台」
+        pat = want if want.startswith("*") else "*" + want
+        if not pat.endswith("*"):
+            pat += "*"
+        return fnmatch.fnmatchcase(actual or "", pat)
+    return want in (actual or "")
 
-    - title / cmdline / path 条件都是「包含」且不区分大小写；留空 = 通配。
-    - cmdline 只在真的遇到带 cmdline 条件的规则时才调用 cmdline_getter 读取，
-      没有这类条件时一次系统调用都不花。
+
+def match_rule(candidates, title, path="", cmdline_getter=None, cls=""):
+    """从候选规则里第一条命中标题/命令行/路径/窗口类的规则，返回字段名小写化的副本。
+
+    - title / cmdline / path 支持「包含」（不区分大小写）或通配符 * ? []；留空 = 通配。
+    - class 为窗口类名条件（包含或通配），需要调用方传入 cls。
+    - enabled:false 的规则直接跳过；cmdline 只在真的遇到带 cmdline 条件的规则时才读取。
     """
     cmdline = None
     title = (title or "").lower()
+    path_l = (path or "").lower()
+    cls_l = (cls or "").lower()
     for cand in candidates:
         if not isinstance(cand, dict):
             continue
+        if cand.get("enabled") is False:
+            continue
         want = str(cand.get("title") or "").strip().lower()
-        if want and want not in title:
+        if not _cond_match(want, title):
             continue
         want_cmd = str(cand.get("cmdline") or "").strip().lower()
         if want_cmd:
             if cmdline is None:
                 raw = cmdline_getter() if cmdline_getter else ""
                 cmdline = (raw or "").lower()
-            if want_cmd not in cmdline:
+            if not _cond_match(want_cmd, cmdline):
                 continue
         want_path = str(cand.get("path") or "").strip().lower()
-        if want_path and want_path not in (path or "").lower():
+        if not _cond_match(want_path, path_l):
+            continue
+        want_cls = str(cand.get("class") or "").strip().lower()
+        if want_cls and not _cond_match(want_cls, cls_l):
             continue
         return {k.lower(): v for k, v in cand.items()}
     return {}
+
+
+def _pct(value, base):
+    """rect 元素：数字为像素，'50%' 为 base 的百分比（向下取整）。"""
+    if isinstance(value, str) and value.endswith("%"):
+        try:
+            return int(round(base * float(value[:-1]) / 100.0))
+        except ValueError:
+            return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def layout_rects(work, layout, mon_rect=None, custom=None):
+    """把布局名换算为 (l,t,r,b)。支持 rect 之外的所有预设；custom 用 custom 四元组。"""
+    l, t, r, b = work
+    w, h = r - l, b - t
+    if layout in ("fill", "max", ""):
+        return (l, t, r, b)
+    if layout == "cover" and mon_rect:
+        return (int(mon_rect[0]), int(mon_rect[1]), int(mon_rect[2]), int(mon_rect[3]))
+    if layout == "left":
+        return (l, t, l + w // 2, b)
+    if layout == "right":
+        return (l + w // 2, t, r, b)
+    if layout == "top":
+        return (l, t, r, t + h // 2)
+    if layout == "bottom":
+        return (l, t + h // 2, r, b)
+    if layout == "topleft":
+        return (l, t, l + w // 2, t + h // 2)
+    if layout == "topright":
+        return (l + w // 2, t, r, t + h // 2)
+    if layout == "bottomleft":
+        return (l, t + h // 2, l + w // 2, b)
+    if layout == "bottomright":
+        return (l + w // 2, t + h // 2, r, b)
+    if layout == "custom" and custom:
+        x = _pct(custom[0], w)
+        y = _pct(custom[1], h)
+        cw = _pct(custom[2], w)
+        ch = _pct(custom[3], h)
+        if cw >= 80 and ch >= 60:
+            return (l + x, t + y, l + x + cw, t + y + ch)
+    return None
 
 
 class Engine:
@@ -992,6 +1188,12 @@ class Engine:
         self._apps_cache = None
         self._apps_ts = 0.0
         self._apps_lock = threading.Lock()
+        # 进程历史：pid -> (ts, ppid, exe)，兜住启动器瞬退后祖先链断裂
+        self.proc_hist = {}
+        self._hist_ts = 0.0
+        self._delay_done = set()     # 已排过延时的 (hwnd, pid)，避免反复排队
+        self.cfg_history = []        # 配置快照（旧→新），用于撤销
+        self._load_cfg_history()
 
     def is_settings_proc(self, pid):
         """该进程是否为 AutoPlace 设置页的独立浏览器 profile。"""
@@ -1110,6 +1312,84 @@ class Engine:
         except OSError:
             pass
 
+    # ---------------- 进程历史 / 配置历史（撤销）
+
+    def _load_cfg_history(self):
+        try:
+            with open(CONFIG_HISTORY_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                self.cfg_history = [x for x in data if isinstance(x, dict)][-10:]
+        except (OSError, ValueError):
+            self.cfg_history = []
+
+    def _push_cfg_history(self, old_cfg):
+        """把改动前的配置压入历史（最多 10 份），供「撤销上次修改」/API 使用。"""
+        try:
+            snap = copy.deepcopy(old_cfg)
+            snap.pop("autostart", None)
+            if self.cfg_history:
+                prev = copy.deepcopy(self.cfg_history[-1])
+                prev.pop("autostart", None)
+                if prev == snap:
+                    return
+            self.cfg_history.append(snap)
+            self.cfg_history = self.cfg_history[-10:]
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = CONFIG_HISTORY_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.cfg_history, f, ensure_ascii=False)
+            os.replace(tmp, CONFIG_HISTORY_FILE)
+        except Exception as e:
+            log(f"配置历史写入失败：{e!r}")
+
+    def _sample_procs(self, force=False):
+        """每 2 秒记一次进程表（pid→ppid/exe），保 10 分钟；启动器瞬退也能回溯。"""
+        now = time.time()
+        if not force and now - self._hist_ts < 2.0:
+            return
+        self._hist_ts = now
+        try:
+            table = winapi.proc_table(0.5)
+        except Exception:
+            return
+        for pid, row in table.items():
+            ppid, exe = row
+            old = self.proc_hist.get(pid)
+            name = (exe or "").lower()
+            if old and old[1] == ppid and old[2] == name:
+                continue
+            self.proc_hist[pid] = (now, ppid, name)
+        cutoff = now - 600
+        for pid in [p for p, v in self.proc_hist.items() if v[0] < cutoff]:
+            self.proc_hist.pop(pid, None)
+        if len(self.proc_hist) > 3000:
+            keep = sorted(self.proc_hist.items(), key=lambda kv: -kv[1][0])[:2000]
+            self.proc_hist = dict(keep)
+
+    def _ancestor_exes(self, pid, depth=5):
+        """父进程链 exe：先用实时快照，断链处用进程历史补全（启动器已退出的情况）。"""
+        names = list(winapi.ancestor_exes(pid, depth))
+        cur = int(pid)
+        for _ in range(depth):
+            live = winapi.proc_table(0.5)
+            row = live.get(cur)
+            if row:
+                ppid, exe = row
+            else:
+                h = self.proc_hist.get(cur)
+                if not h:
+                    break
+                ppid, exe = h[1], h[2]
+            if not ppid or ppid == cur:
+                break
+            parent = live.get(ppid)
+            pname = (parent[1] if parent else (self.proc_hist.get(ppid) or (0, 0, ""))[2] or "").lower()
+            if pname and pname not in names:
+                names.append(pname)
+            cur = ppid
+        return names
+
     # ---------------- 目标屏解析
 
     @staticmethod
@@ -1160,6 +1440,7 @@ class Engine:
         self.seen &= alive
         self.user_moved &= alive
         self._no_max &= alive
+        self._delay_done &= alive
         alive_hwnds = {h for h, _ in alive}
         self.ignore_hwnds &= alive_hwnds
         self.recent = {h: ts for h, ts in self.recent.items() if h in alive_hwnds}
@@ -1217,6 +1498,8 @@ class Engine:
                 hwnd = None
 
             now = time.time()
+            # 进程历史采样：让父进程瞬退的启动器链也能回溯（每 2 秒最多一次）
+            self._sample_procs()
             if hwnd == "__sweep__":
                 # 配置保存后立刻重排现存窗口，不用等 60 秒巡检
                 self.seen.clear()
@@ -1305,19 +1588,24 @@ class Engine:
             if bad and time.time() - bad[0] < 1800:
                 return
 
-            # UWP/商店应用：窗口进程常是 ApplicationFrameHost.exe，按 exe 名
-            # 永远对不上，而且它一般在 ignore_exe 里。所以先拿窗口 AUMID，
-            # 拿到了就以 "uwp:<AUMID>" 为身份，不再受 ignore_exe 限制。
+            # 后台 UWP / 其他虚拟桌面的窗口不接管
+            if winapi.is_cloaked(hwnd) or not winapi.is_on_current_virtual_desktop(hwnd):
+                return
+
+            # UWP/商店应用：优先拿 AUMID。v1.3 只在进程是 ApplicationFrameHost 时取，
+            # Win11 很多商店应用由自身 exe 承载窗口，导致 uwp: 规则永远对不上。
+            # 现在任意 WindowsApps 进程、宿主进程，或配置里存在 uwp: 规则时都读一次。
+            rules = self.cfg.get("rules") or {}
+            has_uwp_rules = any(str(k).lower().startswith(UWP_PREFIX) for k in rules)
             aumid = ""
-            if exe in UWP_HOST_EXES:
-                # 代管窗口只能从窗口属性取，进程本身没有 AUMID
-                aumid = winapi.app_user_model_id(pid.value) or winapi.window_app_id(hwnd)
-                aumid = (aumid or "").lower()
+            if (exe in UWP_HOST_EXES or "\\windowsapps\\" in (path or "").lower()
+                    or has_uwp_rules):
+                aumid = (winapi.app_user_model_id(pid.value)
+                         or winapi.window_app_id(hwnd) or "").strip().lower()
 
             if not aumid and exe in {e.lower() for e in self.cfg.get("ignore_exe", [])}:
                 return
 
-            rules = self.cfg.get("rules") or {}
             ident = exe
             if aumid:
                 ident = UWP_PREFIX + aumid
@@ -1328,19 +1616,28 @@ class Engine:
             else:
                 candidates = _rules_for(rules, exe)
                 if not candidates:
-                    # 壳进程 + 启动器：窗口其实属于另一个 exe。
-                    # WeGame 的窗口在 browser.exe、百度网盘在 BaiduNetdiskUnite.exe，
-                    # 用户配的却是启动器名。沿父进程链找配了规则的祖先；
-                    # 遇到 cmd/powershell 等通用宿主即停止，避免误伤命令行启动的子进程。
+                    # 壳进程 + 启动器：祖先链用实时快照 + 进程历史合并，
+                    # 启动器瞬退（git-gui → wish 这类）也能回溯到用户配的名字。
                     anc_exe, anc_rules = match_ancestor_rule(
-                        rules, exe, winapi.ancestor_exes(pid.value, 5))
+                        rules, exe, self._ancestor_exes(pid.value, 5))
                     if anc_rules:
                         candidates, ident = anc_rules, anc_exe
+            if isinstance(candidates, dict):
+                candidates = [candidates]
+            elif not isinstance(candidates, list):
+                candidates = []
+            # 全局规则 "*" 兜底，排在具体规则之后（具体规则优先）
+            global_rules = [g for g in _rules_for(rules, "*") if isinstance(g, dict)]
+            if global_rules:
+                candidates = list(candidates) + global_rules
 
             tbuf = ctypes.create_unicode_buffer(512)
             user32.GetWindowTextW(hwnd, tbuf, 512)
             title_raw = tbuf.value
             title = title_raw.lower()
+            cbuf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cbuf, 256)
+            cls = cbuf.value.lower()
 
             # 标题黑名单：别的窗口工具（如 other-tool）管着的窗口，完全不接管
             if any(t and t.lower() in title for t in self.cfg.get("ignore_titles", [])):
@@ -1358,11 +1655,11 @@ class Engine:
                 return
 
             # 同一 exe 可以有多条规则（config.json 里写成数组），按顺序取第一条
-            # 标题/命令行/路径都命中的；没写条件的规则视为通配。
+            # 标题/命令行/路径/窗口类都命中的；没写条件的规则视为通配。
             rule = match_rule(
                 candidates, title, path,
                 lambda: cmdline if cmdline is not None
-                else (winapi.process_cmdline(pid.value) or ""))
+                else (winapi.process_cmdline(pid.value) or ""), cls)
             # 无标题时只有明确规则命中才提前定位；带 title 条件的规则不会进入 rule
             if title_empty and not rule:
                 return
@@ -1371,7 +1668,6 @@ class Engine:
                 return
 
             # 没配规则、直接吃默认值的窗口进程，记下来给设置页提示用。
-            # 典型：用户给「雷神加速器」选了屏，实际窗口是 leigod.exe。
             if not candidates:
                 self._note_orphan(ident, exe, path, title_raw,
                                   count=(attempt == 0 and not from_sweep))
@@ -1385,6 +1681,18 @@ class Engine:
                     and winapi.is_fullscreen(hwnd):
                 return
 
+            # 单条规则可延迟生效（例如等启动器/加载动画结束再归位）
+            delay_ms = rule.get("delay_ms")
+            if attempt == 0 and delay_ms and key not in self._delay_done:
+                try:
+                    ms = int(delay_ms)
+                except (TypeError, ValueError):
+                    ms = 0
+                if 0 < ms <= 10000:
+                    self._delay_done.add(key)
+                    self.q.put((hwnd, 0, ms / 1000.0))
+                    return
+
             # 去抖只为压住事件风暴（拖窗口、切标签会连发事件），
             # 200ms 人眼无感，不会挡「关掉后在 2 秒内重开」这种场景。
             # 无标题的提前定位不占去抖窗口，否则随后的 NAMECHANGE 会被挡掉。
@@ -1397,6 +1705,8 @@ class Engine:
                     self.recent[hwnd] = now
 
             mon = self.pick_monitor(target)
+            if not mon and rule.get("fallback") not in (None, "", "none"):
+                mon = self.pick_monitor(rule.get("fallback"))
             if not mon:
                 # 开机早期显示器可能还没枚举完（副屏、按设备名/编号指定的屏都可能缺席），
                 # 别急着丢：1.5 秒后再试，最多 3 次。用负 attempt 标记，与 0/1/2 的纠偏链路互不干扰。
@@ -1406,20 +1716,32 @@ class Engine:
                     self._log_missing_monitor(target)
                 return
 
+            work = mon["work"]
+            mon_rect = mon["rect"]
+            layout = str(rule.get("layout") or "").strip().lower()
+            if layout not in LAYOUTS:
+                layout = ""
             maximize = rule.get("maximize")
             if maximize is None:
                 maximize = self.cfg.get("default_maximize", False)
+            if layout == "max":
+                maximize = True
+            elif layout:
+                maximize = False
             if maximize and key in self._no_max:
                 # 这个窗口试过最大化但系统/程序不认，别再每轮巡检重复搬
                 maximize = False
 
             rect = winapi.window_rect(hwnd)
-            mon_w = mon["work"][2] - mon["work"][0]
-            mon_h = mon["work"][3] - mon["work"][1]
+            mon_w = work[2] - work[0]
+            mon_h = work[3] - work[1]
             # 小窗口（登录框、确认对话框）只挪位置不撑满：
-            # 面积比例 + 绝对宽高双判定，4K 屏也能正确识别登录框；规则可显式覆盖。
+            # 面积比例 + 绝对宽高双判定，4K 屏也能正确识别登录框；
+            # 显式 layout / force_max 时不做小窗降级，规则 small_window 依然可强制。
             small_override = rule.get("small_window")
-            if small_override is not None:
+            if layout or rule.get("force_max"):
+                small = False
+            elif small_override is not None:
                 small = bool(small_override)
             else:
                 ratio = self.cfg.get("small_window_ratio", 0.25)
@@ -1428,12 +1750,52 @@ class Engine:
                 h = (rect[3] - rect[1]) if rect else 0
                 small = bool(rect and mon_w and mon_h and (
                     (w < min_w and h < min_h) or w * h < mon_w * mon_h * ratio))
-            if small and not user32.IsZoomed(hwnd):
-                maximize = False
+
+            # 计算目标布局类型/矩形：
+            #   max   = 工作区最大化；fill = 铺满工作区但不带最大化；
+            #   legacy= 旧默认（非最大化）：只要求窗口在该屏上，不强行改尺寸；
+            #   keep  = 保持原尺寸居中；rect = 半屏/四象限/铺满整屏(cover)/自定义 rect
+            if small:
+                kind, target_rect, move_max = "keep", work, False
+            elif layout == "keep":
+                kind, target_rect, move_max = "keep", work, False
+            elif layout == "max" or (not layout and maximize):
+                kind, target_rect, move_max = "max", work, True
+            elif layout == "cover":
+                kind, target_rect, move_max = "rect", mon_rect, False
+            elif layout in ("left", "right", "top", "bottom", "topleft", "topright",
+                            "bottomleft", "bottomright", "custom"):
+                target_rect = layout_rects(work, layout, mon_rect, rule.get("rect"))
+                if target_rect:
+                    kind, move_max = "rect", False
+                else:
+                    kind, target_rect, move_max = "fill", work, False
+            elif layout == "fill":
+                kind, target_rect, move_max = "fill", work, False
+            else:
+                kind, move_max = "legacy", False
+                target_rect = work
 
             cur = winapi.window_monitor_index(hwnd, self.get_monitors())
             zoomed = bool(user32.IsZoomed(hwnd))
-            already = (cur == mon["index"] and (not maximize or zoomed))
+            if kind == "max":
+                already = (cur == mon["index"] and zoomed)
+            elif kind == "legacy":
+                already = (cur == mon["index"])
+            elif kind == "keep":
+                if rect and winapi.rect_in(rect, work, tol=8):
+                    w0 = rect[2] - rect[0]
+                    h0 = rect[3] - rect[1]
+                    ex = work[0] + max(0, (mon_w - w0) // 2)
+                    ey = work[1] + max(0, (mon_h - h0) // 2)
+                    already = abs(rect[0] - ex) <= 10 and abs(rect[1] - ey) <= 10
+                else:
+                    already = False
+            else:
+                already = bool(not zoomed and rect and
+                               winapi.rect_matches(rect, target_rect, tol=16))
+            if small and zoomed:
+                already = False
 
             # 登录框 → 主界面：同一个 hwnd 原地换了内容，尺寸突然变大。
             # 这种窗口「看着已在副屏」，其实还是登录框的大小/位置，要重新铺一次。
@@ -1444,15 +1806,22 @@ class Engine:
                 cw, ch = rect[2] - rect[0], rect[3] - rect[1]
                 if pw > 200 and ph > 150 and (cw > pw * 1.25 or ch > ph * 1.25):
                     regrown = True
+                    if kind == "legacy":
+                        # 变了尺寸的窗口也要重新按目标区域铺开/居中
+                        already = False
 
             if not already or regrown:
-                if small:
-                    ok = winapi.move_keep_size(hwnd, mon["work"])
+                if kind == "keep":
+                    ok = winapi.move_keep_size(hwnd, work)
+                elif kind == "max":
+                    ok = winapi.move_to_workarea(hwnd, work, True)
+                elif kind in ("legacy", "fill"):
+                    ok = winapi.move_to_workarea(hwnd, work, False)
                 else:
-                    ok = winapi.move_to_workarea(hwnd, mon["work"], maximize)
+                    ok = winapi.move_to_rect(hwnd, target_rect, False)
                 if ok:
                     self._last_moved = True
-                    if maximize and not user32.IsZoomed(hwnd):
+                    if move_max and not user32.IsZoomed(hwnd):
                         # 已铺到工作区但没能最大化：记下来，下次按「不最大化」判定
                         self._no_max.add(key)
                     rect = winapi.window_rect(hwnd)
@@ -1608,6 +1977,8 @@ class Engine:
             "elevated": winapi.self_elevated(),
             "blocked_exes": blocked,
             "needs_admin": bool(blocked),
+            "config_history": len(self.cfg_history),
+            "hotkeys": getattr(self, "hotkeys_active", 0),
         }
 
     def apply(self, data):
@@ -1653,9 +2024,12 @@ class Engine:
         if isinstance(data.get("rules"), dict):
             cfg["rules"] = _normalize_rules(data["rules"])
             log(f"规则已更新：{len(cfg['rules'])} 项")
+        old_cfg = self.cfg
         if not save_config(cfg):
             return False
         # 写盘成功才替换：worker / state 读到的是完整的一版
+        if cfg != old_cfg:
+            self._push_cfg_history(old_cfg)
         dirs_changed = cfg.get("scan_dirs") != self.cfg.get("scan_dirs")
         self.cfg = cfg
         if dirs_changed:
@@ -1700,8 +2074,10 @@ class Engine:
             dirs = remain
         cfg = copy.deepcopy(self.cfg)
         cfg["scan_dirs"] = _normalize_scan_dirs(dirs)
+        old_cfg = self.cfg
         if not save_config(cfg):
             return {"ok": False, "error": "写入配置失败"}
+        self._push_cfg_history(old_cfg)
         self.cfg = cfg
         self._apps_ts = 0.0
         log(f"自定义扫描目录已更新：{len(cfg['scan_dirs'])} 项")
@@ -1726,8 +2102,10 @@ class Engine:
             raise ValueError("不是有效的 AutoPlace 配置（缺少 rules / default_target 等字段）")
         cfg = _merge_config(_default_config(), data)
         cfg["autostart"] = bool(self.cfg.get("autostart", False))
+        old_cfg = self.cfg
         if not save_config(cfg):
             raise RuntimeError("写入配置失败，已保留原配置")
+        self._push_cfg_history(old_cfg)
         self.cfg = cfg
         self._apps_ts = 0.0          # 导入可能带了新的 scan_dirs
         self.unmovable_exes.clear()
@@ -1737,6 +2115,198 @@ class Engine:
         self.q.put(("__sweep__", 0, 0.0))
         log(f"已导入配置：{len(cfg.get('rules') or {})} 条规则")
         return {"ok": True, "rules": len(cfg.get("rules") or {})}
+
+    # ---------------- 撤销 / 孤儿规则采纳 / 诊断
+
+    def _save_cfg_history(self):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = CONFIG_HISTORY_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.cfg_history[-10:], f, ensure_ascii=False)
+            os.replace(tmp, CONFIG_HISTORY_FILE)
+        except OSError:
+            pass
+
+    def undo_config(self):
+        """撤销到上一次保存前的配置快照。"""
+        if not self.cfg_history:
+            return {"ok": False, "error": "没有可撤销的配置"}
+        snap = self.cfg_history[-1]
+        data = copy.deepcopy(snap)
+        data.pop("autostart", None)
+        cfg = _merge_config(_default_config(), data)
+        cfg["autostart"] = bool(self.cfg.get("autostart", False))
+        old_cfg = self.cfg
+        if not save_config(cfg):
+            return {"ok": False, "error": "写入配置失败，原配置未动"}
+        self.cfg_history.pop()
+        self._save_cfg_history()
+        self.cfg = cfg
+        self._apps_ts = 0.0
+        self.unmovable_exes.clear()
+        self.recent.clear()
+        self._missing_mon.clear()
+        self._no_max.clear()
+        self.q.put(("__sweep__", 0, 0.0))
+        log("已撤销上次配置修改")
+        return {"ok": True, "rules": len(cfg.get("rules") or {})}
+
+    def adopt_orphan(self, data):
+        """把最近打开但没命中规则的窗口进程一键加为规则。"""
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "参数错误"}
+        key = str(data.get("key") or "").strip().lower()
+        if not key:
+            return {"ok": False, "error": "缺少程序标识"}
+        target = str(data.get("target") or "secondary").strip().lower()
+        if not _valid_target(target):
+            return {"ok": False, "error": "目标屏无效"}
+        rules = copy.deepcopy(self.cfg.get("rules") or {})
+        rule = {"target": target}
+        if data.get("maximize") is True:
+            rule["maximize"] = True
+        lay = str(data.get("layout") or "").strip().lower()
+        if lay in LAYOUTS:
+            rule["layout"] = lay
+        rules[key] = rule
+        ok = self.apply({"rules": rules})
+        return {"ok": bool(ok), "key": key}
+
+    def _resolve_window(self, hwnd, pid, exe, path, title, cls, cmdline_getter):
+        """给诊断用：解析某窗口命中的规则与候选链。返回 (ident, candidates, rule)。"""
+        rules = self.cfg.get("rules") or {}
+        has_uwp = any(str(k).lower().startswith(UWP_PREFIX) for k in rules)
+        aumid = ""
+        if (exe in UWP_HOST_EXES or "\\windowsapps\\" in (path or "").lower() or has_uwp):
+            aumid = (winapi.app_user_model_id(pid) or winapi.window_app_id(hwnd) or "").strip().lower()
+        ident = UWP_PREFIX + aumid if aumid else exe
+        if aumid:
+            candidates = _rules_for(rules, ident) or _rules_for(rules, exe)
+        else:
+            candidates = _rules_for(rules, exe)
+            if not candidates:
+                anc_exe, anc_rules = match_ancestor_rule(
+                    rules, exe, self._ancestor_exes(pid, 5))
+                if anc_rules:
+                    candidates, ident = anc_rules, anc_exe
+        if isinstance(candidates, dict):
+            candidates = [candidates]
+        candidates = list(candidates or [])
+        gl = [g for g in _rules_for(rules, "*") if isinstance(g, dict)]
+        if gl:
+            candidates = candidates + gl
+        rule = match_rule(candidates, title, path, cmdline_getter, cls)
+        return ident, candidates, rule
+
+    def diagnose(self):
+        """规则调试器：列出当前顶层窗口，说明每个窗口会命中什么规则、下一步做什么。"""
+        mons = self.get_monitors(force=True)
+        out = []
+        try:
+            wins = winapi.list_windows(exclude_pids=(os.getpid(),))
+        except Exception as e:
+            return {"windows": [], "error": str(e)}
+        for w in wins[:40]:
+            hwnd = int(w.get("hwnd") or 0)
+            pid = int(w.get("pid") or 0)
+            exe = (w.get("exe") or "").lower()
+            path = w.get("path") or ""
+            title = w.get("title") or ""
+            cls = w.get("class") or ""
+            item = {"hwnd": hwnd, "title": title, "exe": exe, "class": cls}
+            try:
+                if self.is_settings_proc(pid):
+                    item["result"] = "设置页窗口，不参与定位"
+                    out.append(item)
+                    continue
+                if exe in {e.lower() for e in self.cfg.get("ignore_exe", [])}:
+                    item["result"] = "在忽略名单 ignore_exe 中"
+                    out.append(item)
+                    continue
+                cmd_holder = {"v": None}
+                def _cmd():
+                    if cmd_holder["v"] is None:
+                        cmd_holder["v"] = (winapi.process_cmdline(pid) or "").lower()
+                    return cmd_holder["v"]
+                ident, cands, rule = self._resolve_window(hwnd, pid, exe, path, title.lower(), cls.lower(), _cmd)
+                item["ident"] = ident
+                item["rule_count"] = len(cands)
+                item["matched"] = bool(rule)
+                if rule:
+                    item["target"] = rule.get("target") or self.cfg.get("default_target", "none")
+                    item["layout"] = rule.get("layout") or ("max" if rule.get("maximize") or (rule.get("maximize") is None and self.cfg.get("default_maximize")) else "legacy")
+                    item["fullscreen"] = bool(winapi.is_fullscreen(hwnd))
+                    if item["fullscreen"] and str(rule.get("fullscreen") or "skip") != "move":
+                        item["result"] = "命中规则，但处于全屏保护（不移动）"
+                    elif item["target"] == "none":
+                        item["result"] = "命中规则但目标为「不干预」"
+                    else:
+                        item["result"] = "命中规则 → " + str(item["target"])
+                else:
+                    dt = self.cfg.get("default_target", "none")
+                    item["target"] = dt
+                    item["fullscreen"] = bool(winapi.is_fullscreen(hwnd))
+                    if dt == "none":
+                        item["result"] = "未命中规则，默认不干预"
+                    elif item["fullscreen"]:
+                        item["result"] = "未命中规则，全屏保护"
+                    else:
+                        item["result"] = "未命中规则，走默认 → " + str(dt)
+                key = (exe + "|" + title.lower())
+                if key in self.user_moved_keys or (exe + "|") in self.user_moved_keys:
+                    item["result"] += "（用户手动拖过，已豁免）"
+                item["monitor"] = winapi.window_monitor_index(hwnd, mons)
+            except Exception as e:
+                item["result"] = "诊断失败：%r" % (e,)
+            out.append(item)
+        out.sort(key=lambda x: (bool(x.get("matched")), x.get("exe", "")))
+        return {
+            "windows": out,
+            "rules_count": len(self.cfg.get("rules") or {}),
+            "monitors": [{"device": m.get("device"), "stable": m.get("stable"),
+                          "primary": m.get("primary"), "w": m.get("w"), "h": m.get("h")}
+                         for m in mons],
+        }
+
+    def diagnostics(self, sanitized=True):
+        """导出诊断信息；sanitized=True 时不含路径/标题/程序名/事件正文。"""
+        mons = self.get_monitors(force=True)
+        info = {
+            "version": APP_VERSION,
+            "config_version": self.cfg.get("config_version"),
+            "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "windows_version": f"{sys.getwindowsversion().major}.{sys.getwindowsversion().minor}",
+            "elevated": winapi.self_elevated(),
+            "config_dir_set": bool(os.path.isdir(DATA_DIR)),
+            "enabled": bool(self.cfg.get("enabled")),
+            "monitors": [{"primary": bool(m.get("primary")), "width": m.get("w"),
+                          "height": m.get("h"),
+                          "stable": m.get("stable") if not sanitized else bool(m.get("stable"))}
+                         for m in mons],
+            "rules_count": len(self.cfg.get("rules") or {}),
+            "proc_history": len(self.proc_hist),
+            "orphans_count": len(self.orphans),
+        }
+        if sanitized:
+            summary = {}
+            for i, (k, v) in enumerate((self.cfg.get("rules") or {}).items()):
+                lst = v if isinstance(v, list) else [v]
+                summary["rule-%d" % (i + 1)] = [
+                    {"target": str(r.get("target") or "default"),
+                     "maximize": r.get("maximize"),
+                     "layout": r.get("layout"),
+                     "fullscreen": r.get("fullscreen"),
+                     "conditions": [f for f in ("title", "cmdline", "path", "class") if r.get(f)],
+                     "enabled": r.get("enabled") is not False}
+                    for r in lst if isinstance(r, dict)
+                ]
+            info["rules"] = summary
+        else:
+            info["config"] = self.export_config()
+            info["events"] = read_recent_events(80)
+            info["orphans"] = self.orphan_list(50)
+        return info
 
 
 # ---------------------------------------------------------------- 程序主体
@@ -1752,10 +2322,22 @@ class App:
             export_config=self.engine.export_config,
             import_config=self.engine.import_config,
             update_scan_dirs=self.engine.update_scan_dirs,
+            diagnose=self.engine.diagnose,
+            undo_config=self.engine.undo_config,
+            diagnostics=self.engine.diagnostics,
+            adopt_orphan=self.engine.adopt_orphan,
         )
         self.tray = winapi.Tray("AutoPlace 运行中", self.on_command)
         self.hook = winapi.ShowHook(self.engine.on_show)
         self.move_hook = winapi.UserMoveHook(self.engine.on_user_move)
+        # 全局快捷键：Ctrl+Alt+1/2/3（被占用则自动跳过，不影响其它功能）
+        self.hotkeys = self.tray.register_hotkeys([
+            (1, winapi.MOD_CONTROL | winapi.MOD_ALT, 0x31),   # 当前窗口 → 主屏
+            (2, winapi.MOD_CONTROL | winapi.MOD_ALT, 0x32),   # 当前窗口 → 副屏
+            (3, winapi.MOD_CONTROL | winapi.MOD_ALT, 0x33),   # 当前窗口最大化
+        ])
+        self.engine.hotkeys_active = len(self.hotkeys)
+        self._pause_timer = None
         self._settings_hwnds = set()
         self._settings_lock = threading.Lock()
         self._settings_launching = False   # 正在启动设置页（连点只认一次，慢机也不双开）
@@ -1791,10 +2373,17 @@ class App:
         """值守进程要是没了或卡死，活跃进程这边补一个。"""
         failed = 0
         next_try = 0.0
+        last_loop = time.monotonic()
         while not self._hb_stop.is_set():
             self._hb_stop.wait(GUARD_SEC)
             if self._hb_stop.is_set():
                 return
+            now_m = time.monotonic()
+            gap = now_m - last_loop
+            last_loop = now_m
+            if gap > GUARD_SEC * 2 + 5:
+                # 刚从休眠/挂起恢复：给值守一个心跳周期自证，不急着杀
+                continue
             if _age(ALIVE_DOG) < HEARTBEAT_SEC * 6:
                 failed = 0
                 next_try = 0.0
@@ -1837,7 +2426,13 @@ class App:
                 (MENU_CLEAR_MOVED, None),
                 (MENU_LOGS, None),
                 ("-", None),
+                (MENU_FG_PRIMARY + "  (Ctrl+Alt+1)", None),
+                (MENU_FG_SECONDARY + "  (Ctrl+Alt+2)", None),
+                (MENU_FG_MAX + "  (Ctrl+Alt+3)", None),
+                ("-", None),
                 (MENU_TOGGLE, bool(self.engine.cfg.get("enabled"))),
+                (MENU_PAUSE_1H, None),
+                (MENU_UNDO, None),
                 (MENU_AUTOSTART, autostart_installed()),
             ]
             # 只有普通权限时才提示提权：提权后才能挪动以管理员运行的程序
@@ -1849,7 +2444,88 @@ class App:
             self.open_settings()
         elif isinstance(cmd, tuple) and cmd[0] == "pick":
             self.dispatch(cmd[1])
+        elif isinstance(cmd, tuple) and cmd[0] == "hotkey":
+            self._hotkey_action(int(cmd[1]))
         return None
+
+    # ---------------- 快捷动作（托盘 / 全局热键）
+
+    def _foreground_window(self):
+        try:
+            hwnd = int(winapi.user32.GetForegroundWindow() or 0)
+        except Exception:
+            return 0
+        return hwnd
+
+    def _move_foreground(self, target):
+        hwnd = self._foreground_window()
+        if not hwnd or hwnd == getattr(self.tray, "hwnd", None):
+            return False
+        try:
+            if not winapi.window_alive(hwnd) or self.engine._pid_of(hwnd) == os.getpid():
+                return False
+        except Exception:
+            return False
+        mon = self.engine.pick_monitor(target)
+        if not mon:
+            return False
+        ok = winapi.move_to_workarea(hwnd, mon["work"], True)
+        if ok:
+            event("快捷动作：当前窗口 → %s" % target)
+        return ok
+
+    def _maximize_foreground(self):
+        hwnd = self._foreground_window()
+        if not hwnd:
+            return False
+        try:
+            if not winapi.window_alive(hwnd) or self.engine._pid_of(hwnd) == os.getpid():
+                return False
+            r = winapi.window_rect(hwnd)
+            if not r:
+                return False
+            cx, cy = (r[0] + r[2]) // 2, (r[1] + r[3]) // 2
+            mons = self.engine.get_monitors()
+            mon = next((m for m in mons
+                        if m["rect"][0] <= cx <= m["rect"][2] and m["rect"][1] <= cy <= m["rect"][3]),
+                       None) or self.engine.pick_monitor("primary")
+            if not mon:
+                return False
+            return winapi.move_to_workarea(hwnd, mon["work"], True)
+        except Exception:
+            return False
+
+    def _hotkey_action(self, hid):
+        if hid == 1:
+            self._move_foreground("primary")
+        elif hid == 2:
+            self._move_foreground("secondary")
+        elif hid == 3:
+            self._maximize_foreground()
+
+    def _pause_for(self, seconds):
+        """临时暂停自动定位若干秒，到点自动恢复。"""
+        def _set(enabled):
+            cfg = dict(self.engine.cfg)
+            if cfg.get("enabled") == enabled:
+                return
+            cfg["enabled"] = enabled
+            old = self.engine.cfg
+            if save_config(cfg):
+                self.engine._push_cfg_history(old)
+                self.engine.cfg = cfg
+            self.refresh_tip()
+        _set(False)
+        if self._pause_timer is not None:
+            try:
+                self._pause_timer.cancel()
+            except Exception:
+                pass
+        t = threading.Timer(max(1, seconds), lambda: _set(True))
+        t.daemon = True
+        t.start()
+        self._pause_timer = t
+        event("已暂停自动定位 %d 分钟" % max(1, seconds // 60))
 
     def dispatch(self, label):
         if label == MENU_SETTINGS:
@@ -1867,6 +2543,17 @@ class App:
             self.engine.clear_user_moved()
             self.engine.q.put(("__sweep__", 0, 0.0))
             log("已清除手动位置记忆，窗口将按规则重新归位")
+        elif label.startswith(MENU_FG_PRIMARY):
+            self._move_foreground("primary")
+        elif label.startswith(MENU_FG_SECONDARY):
+            self._move_foreground("secondary")
+        elif label.startswith(MENU_FG_MAX):
+            self._maximize_foreground()
+        elif label == MENU_PAUSE_1H:
+            self._pause_for(3600)
+        elif label == MENU_UNDO:
+            res = self.engine.undo_config()
+            log("撤销配置：" + ("成功" if res.get("ok") else str(res.get("error"))))
         elif label == MENU_LOGS:
             self.open_logs()
         elif label == MENU_TOGGLE:
@@ -2161,6 +2848,10 @@ class App:
             except Exception:
                 pass
         try:
+            self.tray.unregister_hotkeys(self.hotkeys)
+        except Exception:
+            pass
+        try:
             self.server.stop()
         except Exception:
             pass
@@ -2170,6 +2861,10 @@ class App:
         # 注意：这里不写 disabled.flag —— 崩溃或异常退出时看护应当把它拉回来
         self._hb_stop.set()
         self.engine.running = False
+        try:
+            self.tray.unregister_hotkeys(self.hotkeys)
+        except Exception:
+            pass
         for h in (self.hook, self.move_hook):
             try:
                 h.uninstall()
@@ -2248,6 +2943,9 @@ def run_standby():
     except OSError:
         pass
     _touch(ALIVE_DOG)
+    last_hb = None
+    stale_since = None
+    last_loop = time.monotonic()
 
     while True:
         if os.path.exists(DISABLED_FLAG):
@@ -2255,11 +2953,28 @@ def run_standby():
             return 0
         _touch(ALIVE_DOG)
 
+        now_m = time.monotonic()
         pid = _read_pid(MAIN_PID)
         alive = pid_alive(pid)
-        hb = _age(ALIVE_MAIN)
-        if not alive or hb > HEARTBEAT_SEC * 9:
-            event(f"活跃进程 {pid} 失联（存活={alive}，心跳={int(hb)}s），准备接管")
+        raw_hb = _read_tick(ALIVE_MAIN)
+        hb = max(0.0, (winapi.ticks_ms() - raw_hb) / 1000.0) if raw_hb else 1e9
+        if now_m - last_loop > GUARD_SEC * 2 + 5:
+            # 刚从休眠/挂起恢复：本轮只重置基线，不把正常主进程当卡死
+            stale_since = None
+            last_hb = raw_hb
+            last_loop = now_m
+            time.sleep(GUARD_SEC)
+            continue
+        last_loop = now_m
+        if raw_hb != last_hb:
+            last_hb = raw_hb
+            stale_since = None
+        elif stale_since is None:
+            stale_since = now_m
+        hb_stale = stale_since is not None and (now_m - stale_since) > HEARTBEAT_SEC * 4
+        if not alive or hb_stale:
+            why = "已退出" if not alive else f"心跳停止 {int(hb)}s"
+            event(f"活跃进程 {pid} {why}，准备接管")
             if alive:
                 # 主进程还活着但心跳停了：多半卡死，单实例锁被它占着，
                 # 不先结束它，acquire_single_instance 永远失败。

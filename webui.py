@@ -16,7 +16,7 @@ UI_FILE = os.path.join(BASE, "ui.html")
 
 
 class _Handler(BaseHTTPRequestHandler):
-    server_version = "AutoPlace/1.3"
+    server_version = "AutoPlace/1.4"
 
     # 由外部注入的回调
     get_state = None
@@ -26,6 +26,10 @@ class _Handler(BaseHTTPRequestHandler):
     export_config = None
     import_config = None
     update_scan_dirs = None
+    diagnose = None
+    undo_config = None
+    diagnostics = None
+    adopt_orphan = None
     token = ""
 
     def log_message(self, fmt, *args):
@@ -87,6 +91,25 @@ class _Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json({"error": str(e)}, 500)
             return
+        if path == "/api/diagnose":
+            try:
+                self._json(self.diagnose() if self.diagnose else {"windows": []})
+            except Exception as e:
+                self._json({"error": str(e)}, 500)
+            return
+        if path == "/api/diagnostics":
+            try:
+                q = parse_qs(urlparse(self.path).query)
+                sanitized = (q.get("full", ["0"])[0] != "1")
+                data = self.diagnostics(sanitized) if self.diagnostics else {}
+                name = "autoplace-diagnostics-%s.json" % time.strftime("%Y%m%d-%H%M%S")
+                body = json.dumps(data, ensure_ascii=False, indent=2)
+                self._send(200, body, "application/json; charset=utf-8", {
+                    "Content-Disposition": 'attachment; filename="%s"' % name,
+                })
+            except Exception as e:
+                self._json({"error": str(e)}, 500)
+            return
         if path == "/favicon.ico":
             try:
                 with open(os.path.join(BASE, "icon.ico"), "rb") as f:
@@ -133,6 +156,21 @@ class _Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
+        if path == "/api/undo":
+            try:
+                self._json(self.undo_config() if self.undo_config else {"ok": False})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/adopt_orphan":
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                if self.adopt_orphan is None:
+                    raise RuntimeError("当前版本不支持该操作")
+                self._json(self.adopt_orphan(data))
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
         if path == "/api/scan_dirs":
             try:
                 data = json.loads(raw.decode("utf-8"))
@@ -155,7 +193,8 @@ class SettingsServer:
 
     def __init__(self, get_state, apply_config, rescan,
                  restart_admin=None, export_config=None, import_config=None,
-                 update_scan_dirs=None):
+                 update_scan_dirs=None, diagnose=None, undo_config=None,
+                 diagnostics=None, adopt_orphan=None):
         self._get_state = get_state
         self._apply = apply_config
         self._rescan = rescan
@@ -163,6 +202,10 @@ class SettingsServer:
         self._export_config = export_config
         self._import_config = import_config
         self._update_scan_dirs = update_scan_dirs
+        self._diagnose = diagnose
+        self._undo_config = undo_config
+        self._diagnostics = diagnostics
+        self._adopt_orphan = adopt_orphan
         self.httpd = None
         self.port = 0
         self.token = ""
@@ -188,6 +231,16 @@ class SettingsServer:
             "update_scan_dirs": staticmethod(
                 lambda d: self._update_scan_dirs(d) if self._update_scan_dirs
                 else {"ok": False, "error": "当前版本不支持自定义扫描目录"}),
+            "diagnose": staticmethod(
+                lambda: self._diagnose() if self._diagnose else {"windows": []}),
+            "undo_config": staticmethod(
+                lambda: self._undo_config() if self._undo_config else {"ok": False}),
+            "diagnostics": staticmethod(
+                lambda sanitized=True: (self._diagnostics(sanitized)
+                                        if self._diagnostics else {})),
+            "adopt_orphan": staticmethod(
+                lambda d: (self._adopt_orphan(d) if self._adopt_orphan
+                           else {"ok": False, "error": "当前版本不支持"})),
         })
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.httpd.daemon_threads = True

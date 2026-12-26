@@ -665,5 +665,87 @@ class FullscreenGuardTest(unittest.TestCase):
         self.assertFalse(w._is_fullscreen_rect((0, 0, 1680, 1050), mon, popup))
 
 
+class V14FeatureTest(unittest.TestCase):
+    """v1.4 新能力与旧配置兼容：布局、新条件、全局规则、稳定屏 ID。"""
+
+    def test_clean_rule_new_fields(self):
+        r = autoplace._clean_rule({
+            "Layout": " LEFT ", "rect": ["0", "0", "50%", "100%"],
+            "window_class": "Chrome_WidgetWin_1", "enabled": False,
+            "delay_ms": 500, "force_max": True, "fallback": "PRIMARY",
+            "title": "Demo", "target": "secondary", "maximize": True,
+        })
+        self.assertEqual(r["layout"], "left")
+        self.assertEqual(r["rect"], [0, 0, "50%", "100%"])
+        self.assertEqual(r["class"], "Chrome_WidgetWin_1")
+        self.assertIs(r["enabled"], False)
+        self.assertEqual(r["delay_ms"], 500)
+        self.assertIs(r["force_max"], True)
+        self.assertEqual(r["fallback"], "primary")
+        self.assertEqual(r["title"], "Demo")
+        self.assertEqual(r["target"], "secondary")
+        self.assertIs(r["maximize"], True)
+        bad = autoplace._clean_rule({"layout": "bogus", "rect": [1, 2], "delay_ms": -5,
+                                     "fallback": "nowhere", "enabled": True})
+        for k in ("layout", "rect", "delay_ms", "fallback", "enabled"):
+            self.assertNotIn(k, bad)
+
+    def test_match_rule_wildcard_class_disabled(self):
+        cands = [
+            {"title": "*", "enabled": False, "target": "primary"},
+            {"title": "工作*台", "class": "Chrome_*", "target": "secondary"},
+            {"title": "工作台", "target": "primary"},
+        ]
+        r = autoplace.match_rule(cands, "我的工作台", "C:\\x.exe", None, "chrome_widgetwin_1")
+        self.assertEqual(r["target"], "secondary")
+        # 窗口类不匹配 → 落到第三条普通包含
+        r2 = autoplace.match_rule(cands, "我的工作台", "C:\\x.exe", None, "notepad")
+        self.assertEqual(r2["target"], "primary")
+        # 禁用规则被跳过
+        cands2 = [{"enabled": False, "target": "primary"}, {"target": "secondary"}]
+        self.assertEqual(autoplace.match_rule(cands2, "t", "")["target"], "secondary")
+
+    def test_layout_rects(self):
+        work = (100, 50, 1300, 850)   # 1200×800
+        self.assertEqual(autoplace.layout_rects(work, "left"), (100, 50, 700, 850))
+        self.assertEqual(autoplace.layout_rects(work, "right"), (700, 50, 1300, 850))
+        self.assertEqual(autoplace.layout_rects(work, "top"), (100, 50, 1300, 450))
+        self.assertEqual(autoplace.layout_rects(work, "bottom"), (100, 450, 1300, 850))
+        self.assertEqual(autoplace.layout_rects(work, "topleft"), (100, 50, 700, 450))
+        self.assertEqual(autoplace.layout_rects(work, "bottomright"), (700, 450, 1300, 850))
+        self.assertEqual(autoplace.layout_rects(work, "cover", (0, 0, 1400, 900)), (0, 0, 1400, 900))
+        self.assertEqual(autoplace.layout_rects(work, "custom", None, ["10%", "10%", "50%", "50%"]),
+                         (220, 130, 820, 530))
+        self.assertIsNone(autoplace.layout_rects(work, "custom", None, [0, 0, 10, 10]))
+
+    def test_stable_id_target(self):
+        self.assertTrue(autoplace._valid_target("id:mid-0123456789"))
+        mons = [
+            {"index": 0, "device": "\\\\.\\DISPLAY1", "stable": "mid-aaaa", "primary": True,
+             "rect": (0, 0, 1920, 1080), "work": (0, 0, 1920, 1040)},
+            {"index": 1, "device": "\\\\.\\DISPLAY2", "stable": "mid-bbbb", "primary": False,
+             "rect": (1920, 0, 3840, 1080), "work": (1920, 0, 3840, 1040)},
+        ]
+        m = autoplace.pick_monitor_from(mons, "id:mid-bbbb")
+        self.assertEqual(m["index"], 1)
+        self.assertIsNone(autoplace.pick_monitor_from(mons, "id:mid-cccc"))
+
+    def test_old_config_compat(self):
+        old = {
+            "enabled": True, "default_target": "none", "default_maximize": False,
+            "rules": {"demo.exe": {"target": "secondary", "maximize": True, "fullscreen": "skip"}},
+            "ignore_exe": ["conhost.exe"], "small_window_ratio": 0.25,
+            "small_window_size": [520, 400], "recheck_ms": [120, 900],
+            "autostart": False,
+        }
+        cfg = autoplace._merge_config(autoplace._default_config(), old)
+        rule = cfg["rules"]["demo.exe"]
+        self.assertEqual(rule["target"], "secondary")
+        self.assertIs(rule["maximize"], True)
+        self.assertEqual(rule["fullscreen"], "skip")
+        self.assertEqual(cfg["config_version"], autoplace.CONFIG_VERSION)
+        self.assertNotIn("layout", rule)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

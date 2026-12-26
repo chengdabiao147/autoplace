@@ -984,6 +984,7 @@ def monitor_summary():
             "work_width": m["ww"],
             "work_height": m["wh"],
             "device": m["device"],
+            "stable": m.get("stable") or "",
             "label": f"{'主屏' if m['primary'] else '副屏'} {m['w']}×{m['h']}",
         })
     return out

@@ -379,6 +379,12 @@
     <button class="mini" id="addScanDir" title="把一个文件夹加入扫描范围（绿色软件目录等）">添加文件夹…</button>
     <span class="chips" id="scanDirChips"></span>
   </div>
+  <div class="row" style="margin-bottom:12px">
+    <button class="mini" id="btnDiagnose" title="查看当前窗口为什么命中/没命中规则">规则诊断</button>
+    <button class="mini" id="btnDiagExport" title="导出脱敏诊断信息（不含路径、标题、程序名）">导出诊断包</button>
+    <button class="mini" id="btnUndo" title="撤销上一次保存的配置修改">撤销上次修改</button>
+    <span class="card-desc">快捷键：Ctrl+Alt+1 当前窗口→主屏，Ctrl+Alt+2 →副屏，Ctrl+Alt+3 最大化</span>
+  </div>
 
   <div class="grid">
     <section class="card panel">
@@ -441,6 +447,18 @@
   </div>
 </div>
 
+<div class="modal" id="diagModal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-label="规则诊断">
+    <div class="modal-head">
+      <span class="card-title">规则诊断</span>
+      <span class="card-desc" id="diagSummary"></span>
+      <div class="spacer"></div>
+      <button class="mini ghost" id="diagClose">关闭</button>
+    </div>
+    <div class="modal-body" id="diagBody"></div>
+  </div>
+</div>
+
 <div class="foot">
   <span class="hint" id="hint">右栏选好目标屏和是否全屏后点保存即可；未保存前的改动不会落盘</span>
   <button id="reload">放弃改动</button>
@@ -487,6 +505,8 @@ function resolveMonitorTarget(t) {
   if (key === "secondary") return mons.find(x => !x.primary) || null;
   const mm = /^monitor:(\d+)$/.exec(key);
   if (mm) return mons.find(x => String(x.index) === mm[1]) || null;
+  const idm = /^id:(.+)$/.exec(key);
+  if (idm) return mons.find(x => String(x.stable || "").toLowerCase() === idm[1]) || null;
   return mons.find(x => sameTarget(monValue(x), t)) || null;
 }
 function targetLabel(t, depth) {
@@ -723,6 +743,22 @@ function renderRuleEditor() {
         </select>
       </div>
       <div class="row">
+        <label class="fl" style="width:64px">布局</label>
+        <select data-f="layout" title="窗口在目标屏上的摆放方式">
+          ${[["", "默认（跟随全屏开关）"], ["max", "最大化"], ["fill", "铺满工作区"], ["keep", "保持尺寸居中"],
+             ["cover", "铺满整屏（盖任务栏）"], ["left", "左半屏"], ["right", "右半屏"],
+             ["top", "上半屏"], ["bottom", "下半屏"], ["topleft", "左上"], ["topright", "右上"],
+             ["bottomleft", "左下"], ["bottomright", "右下"], ["custom", "自定义 rect"]]
+            .map(([v, lb]) => `<option value="${v}"${(r.layout || "") === v ? " selected" : ""}>${lb}</option>`).join("")}
+        </select>
+        <label class="fl">目标缺失回退</label>
+        <select data-f="fallback">
+          <option value=""${!r.fallback ? " selected" : ""}>不回退</option>
+          <option value="primary"${r.fallback === "primary" ? " selected" : ""}>主屏</option>
+          <option value="secondary"${r.fallback === "secondary" ? " selected" : ""}>副屏</option>
+        </select>
+      </div>
+      <div class="row">
         <label class="fl" style="width:64px">全屏时</label>
         <select data-f="fullscreen" title="窗口处于独占/无边框全屏时是否也移动（默认不动，避免黑闪）">
           <option value="skip"${r.fullscreen !== "move" ? " selected" : ""}>不移动（默认）</option>
@@ -730,8 +766,19 @@ function renderRuleEditor() {
         </select>
       </div>
       <div class="row">
+        <label class="fl" style="width:64px">强制最大化</label>
+        <label class="switch"><input type="checkbox" data-f="force_max"${r.force_max ? " checked" : ""}><span class="track"></span><span>忽略小窗判定</span></label>
+        <label class="switch"><input type="checkbox" data-f="rule_enabled"${r.enabled !== false ? " checked" : ""}><span class="track"></span><span>启用这条规则</span></label>
+        <label class="fl">延时</label>
+        <input type="number" data-f="delay_ms" min="0" max="10000" step="50" style="width:80px" value="${r.delay_ms || ""}" placeholder="ms">
+      </div>
+      <div class="row">
         <label class="fl" style="width:64px">标题包含</label>
-        <input type="text" data-f="title" value="${esc(r.title || "")}" placeholder="留空 = 不限制">
+        <input type="text" data-f="title" value="${esc(r.title || "")}" placeholder="留空 = 不限制；支持 * ? 通配符">
+      </div>
+      <div class="row">
+        <label class="fl" style="width:64px">窗口类</label>
+        <input type="text" data-f="class" value="${esc(r.class || "")}" placeholder="留空 = 不限制，如 CabinetWClass 或 Chrome_WidgetWin_*">
       </div>
       <div class="row">
         <label class="fl" style="width:64px">命令行包含</label>
@@ -740,6 +787,10 @@ function renderRuleEditor() {
       <div class="row">
         <label class="fl" style="width:64px">路径包含</label>
         <input type="text" data-f="path" value="${esc(r.path || "")}" placeholder="留空 = 不限制，如 D:\\Games\\">
+      </div>
+      <div class="row">
+        <label class="fl" style="width:64px">自定义 rect</label>
+        <input type="text" data-f="rect" value="${esc(Array.isArray(r.rect) ? r.rect.join(",") : (r.rect || ""))}" placeholder="x,y,w,h（像素或百分比），如 0,0,50%,100%">
       </div>
     </div>`).join("");
 }
@@ -845,7 +896,7 @@ function renderUnconfigured() {
         <option value="inherit"${DRAFT.pendingMax[a.exe] !== "yes" ? " selected" : ""}>默认</option>
         <option value="yes"${DRAFT.pendingMax[a.exe] === "yes" ? " selected" : ""}>全屏</option>
       </select></td>
-      <td class="act"><button class="mini ghost" data-hide="${esc(a.exe)}" title="从扫描列表隐藏">隐藏</button></td>
+      <td class="act">${a.orphan ? `<button class="mini" data-adopt="${esc(a.exe)}" title="按上面选的目标屏（未选则副屏）立即加入已配置规则">采纳</button>` : ""}<button class="mini ghost" data-hide="${esc(a.exe)}" title="从扫描列表隐藏">隐藏</button></td>
     </tr>`).join("")}</tbody></table>`;
   box.querySelectorAll("select[data-pending]").forEach(sel => {
     sel.addEventListener("change", () => {
@@ -863,6 +914,26 @@ function renderUnconfigured() {
       if (sel.value === "inherit") delete DRAFT.pendingMax[exe];
       else DRAFT.pendingMax[exe] = sel.value;
       renderUnconfigured();
+    });
+  });
+  box.querySelectorAll("button[data-adopt]").forEach(b => {
+    b.addEventListener("click", async () => {
+      const key = b.dataset.adopt;
+      const target = DRAFT.pending[key] || "secondary";
+      const r = await api("/api/adopt_orphan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key, target, maximize: DRAFT.pendingMax[key] === "yes" }),
+      });
+      const j = await r.json();
+      if (j.ok) {
+        delete DRAFT.pending[key];
+        delete DRAFT.pendingMax[key];
+        await loadState();
+        toast(`已采纳 ${keyLabel(key)} → ${targetLabel(target)}`);
+      } else {
+        toast("采纳失败：" + (j.error || "未知错误"), true);
+      }
     });
   });
   box.querySelectorAll("button[data-hide]").forEach(b => {
@@ -1126,7 +1197,29 @@ document.getElementById("ruleModalBody").addEventListener("input", (e) => {
   if (!inp || !_edit) return;
   const r = _edit.rules[+inp.closest(".rule-block").dataset.idx];
   const f = inp.dataset.f;
+  if (inp.type === "checkbox") {
+    if (f === "force_max") {
+      if (inp.checked) r.force_max = true; else delete r.force_max;
+    } else if (f === "rule_enabled") {
+      if (inp.checked) delete r.enabled; else r.enabled = false;
+    }
+    return;
+  }
   const v = inp.value.trim();
+  if (f === "rect") {
+    if (!v) { delete r.rect; return; }
+    const parts = v.split(/[,，]/).map(s => s.trim()).filter(Boolean).map(s => {
+      const n = Number(s.replace("%", ""));
+      return s.endsWith("%") ? (isNaN(n) ? s : n + "%") : (isNaN(n) ? s : n);
+    });
+    r.rect = parts.slice(0, 4);
+    return;
+  }
+  if (f === "delay_ms") {
+    const n = Number(v);
+    if (n > 0) r.delay_ms = Math.round(n); else delete r.delay_ms;
+    return;
+  }
   if (v) r[f] = v; else delete r[f];
 });
 document.getElementById("ruleModalBody").addEventListener("change", (e) => {
@@ -1141,6 +1234,10 @@ document.getElementById("ruleModalBody").addEventListener("change", (e) => {
     if (sel.value === "yes") r.maximize = true; else delete r.maximize;
   } else if (f === "fullscreen") {
     if (sel.value === "move") r.fullscreen = "move"; else delete r.fullscreen;
+  } else if (f === "layout") {
+    if (sel.value) r.layout = sel.value; else delete r.layout;
+  } else if (f === "fallback") {
+    if (sel.value) r.fallback = sel.value; else delete r.fallback;
   }
 });
 document.getElementById("ruleModalBody").addEventListener("click", (e) => {
@@ -1221,6 +1318,55 @@ document.getElementById("importFile").addEventListener("change", async (e) => {
     toast("导入失败：" + err, true);
   }
 });
+// ---------- 规则诊断 / 诊断包 / 撤销 ----------
+document.getElementById("btnDiagnose").addEventListener("click", async () => {
+  try {
+    const r = await api("/api/diagnose");
+    const j = await r.json();
+    if (j.error) { toast("诊断失败：" + j.error, true); return; }
+    const wins = j.windows || [];
+    document.getElementById("diagSummary").textContent =
+      `${wins.length} 个窗口 · ${j.rules_count || 0} 条规则`;
+    const rows = wins.map(w => `<tr>
+      <td><div class="name">${esc(w.title || "(无标题)")}</div>
+        <div class="exe">${esc(w.exe)}${w.ident && w.ident !== w.exe ? " · " + esc(keyLabel(w.ident)) : ""}</div></td>
+      <td><div class="name" style="font-weight:normal">${esc(w.result || "")}</div>
+        ${w.class ? `<div class="exe">窗口类 ${esc(w.class)}</div>` : ""}</td>
+    </tr>`).join("");
+    document.getElementById("diagBody").innerHTML = rows
+      ? `<table><tbody>${rows}</tbody></table>`
+      : `<div class="empty">当前没有可诊断的顶层窗口</div>`;
+    document.getElementById("diagModal").hidden = false;
+  } catch (e) {
+    toast("诊断失败：" + e, true);
+  }
+});
+document.getElementById("diagClose").addEventListener("click", () => {
+  document.getElementById("diagModal").hidden = true;
+});
+document.getElementById("diagModal").addEventListener("click", (e) => {
+  if (e.target.id === "diagModal") e.target.hidden = true;
+});
+document.getElementById("btnDiagExport").addEventListener("click", () => {
+  const a = document.createElement("a");
+  a.href = "/api/diagnostics?token=" + encodeURIComponent(TOKEN);
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast("已导出脱敏诊断包");
+});
+document.getElementById("btnUndo").addEventListener("click", async () => {
+  const r = await api("/api/undo", { method: "POST" });
+  const j = await r.json();
+  if (j.ok) {
+    await loadState();
+    toast("已撤销上次配置修改");
+  } else {
+    toast("撤销失败：" + (j.error || "没有可撤销的记录"), true);
+  }
+});
+
 loadState();
 
 // 「最近打开」随时在变：开个程序就能在右栏看到，不用手动刷新

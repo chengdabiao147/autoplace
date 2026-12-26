@@ -10,7 +10,9 @@
 """
 
 import ctypes
+import hashlib
 import os
+import threading
 import time
 from ctypes import (WINFUNCTYPE, POINTER, Structure, Union, byref, sizeof,
                     c_void_p, c_int, c_uint, c_long, c_ulong, c_wchar, c_wchar_p)
@@ -22,6 +24,10 @@ advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+try:
+    dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+except OSError:
+    dwmapi = None
 
 # ---------------------------------------------------------------- 常量
 
@@ -115,6 +121,14 @@ EVENT_OBJECT_SHOW = 0x8002
 EVENT_OBJECT_NAMECHANGE = 0x800C
 EVENT_OBJECT_CREATE = 0x8000
 EVENT_SYSTEM_MOVESIZEEND = 0x000B      # 用户拖动/缩放窗口结束；程序自己 SetWindowPos 不触发
+EVENT_SYSTEM_MINIMIZESTART = 0x0016
+EVENT_SYSTEM_MINIMIZEEND = 0x0017
+DWMWA_CLOAKED = 14
+WM_HOTKEY = 0x0312
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_NOREPEAT = 0x4000
 WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
 OBJID_WINDOW = 0
@@ -153,6 +167,17 @@ class MONITORINFOEXW(Structure):
         ("rcWork", RECT),
         ("dwFlags", wintypes.DWORD),
         ("szDevice", c_wchar * 32),
+    ]
+
+
+class DISPLAY_DEVICEW(Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("DeviceName", c_wchar * 32),
+        ("DeviceString", c_wchar * 128),
+        ("StateFlags", wintypes.DWORD),
+        ("DeviceID", c_wchar * 128),
+        ("DeviceKey", c_wchar * 128),
     ]
 
 
@@ -383,6 +408,8 @@ kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 kernel32.GetApplicationUserModelId.argtypes = [wintypes.HANDLE, POINTER(wintypes.UINT),
                                                c_wchar_p]
 kernel32.GetApplicationUserModelId.restype = ctypes.c_long
+kernel32.GetTickCount64.argtypes = []
+kernel32.GetTickCount64.restype = ctypes.c_uint64
 
 kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
 kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
@@ -410,6 +437,22 @@ user32.GetWindowRect.restype = wintypes.BOOL
 user32.SetProcessDpiAwarenessContext.argtypes = [c_void_p]
 user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
 
+user32.EnumDisplayDevicesW.argtypes = [c_wchar_p, wintypes.DWORD,
+                                       POINTER(DISPLAY_DEVICEW), wintypes.DWORD]
+user32.EnumDisplayDevicesW.restype = wintypes.BOOL
+user32.RegisterHotKey.argtypes = [wintypes.HWND, c_int, wintypes.UINT, wintypes.UINT]
+user32.RegisterHotKey.restype = wintypes.BOOL
+user32.UnregisterHotKey.argtypes = [wintypes.HWND, c_int]
+user32.UnregisterHotKey.restype = wintypes.BOOL
+
+if dwmapi is not None:
+    try:
+        dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD,
+                                                 c_void_p, wintypes.DWORD]
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+    except Exception:
+        pass
+
 # 自绘图标用到的 GDI 接口——64 位下必须显式声明 restype，否则句柄会被截断
 user32.GetDC.argtypes = [wintypes.HWND]
 user32.GetDC.restype = wintypes.HDC
@@ -430,6 +473,14 @@ gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
 gdi32.DeleteObject.restype = wintypes.BOOL
 gdi32.DeleteDC.argtypes = [wintypes.HDC]
 gdi32.DeleteDC.restype = wintypes.BOOL
+
+
+def ticks_ms():
+    """开机以来的单调毫秒数（不受系统时间修改、休眠影响语义）。"""
+    try:
+        return int(kernel32.GetTickCount64())
+    except Exception:
+        return int(time.monotonic() * 1000)
 
 
 def enable_dpi_awareness():
@@ -453,11 +504,29 @@ def enable_dpi_awareness():
 
 # ---------------------------------------------------------------- 显示器
 
+def monitor_stable_id(device):
+    """显示器的稳定标识（按 EDID/接口设备 ID 哈希），换接口重排 DISPLAYn 也不变。
+
+    取不到 EDID 时返回空串；调用方退回设备名匹配。
+    """
+    try:
+        dd = DISPLAY_DEVICEW()
+        dd.cb = sizeof(DISPLAY_DEVICEW)
+        if user32.EnumDisplayDevicesW(device, 0, byref(dd), 0):
+            src = (dd.DeviceID or "").strip().lower()
+            if src:
+                return "mid:" + hashlib.sha1(src.encode("utf-8", "replace")).hexdigest()[:10]
+    except Exception:
+        pass
+    return ""
+
+
 def list_monitors():
     """返回显示器列表（按虚拟桌面从左到右排序）。
 
     每项：index / device / primary / work=(l,t,r,b) / rect=(l,t,r,b) /
-          w,h（屏幕真实分辨率，rcMonitor）/ ww,wh（工作区尺寸，rcWork）
+          w,h（屏幕真实分辨率，rcMonitor）/ ww,wh（工作区尺寸，rcWork） /
+          stable（稳定 ID，见 monitor_stable_id，可能为空）
     work 是扣除任务栏后的可用区，窗口定位一律用它；对外展示「分辨率」用 w×h。
     """
     found = []
@@ -470,6 +539,7 @@ def list_monitors():
             rect = mi.rcMonitor
             found.append({
                 "device": mi.szDevice,
+                "stable": monitor_stable_id(mi.szDevice),
                 "primary": bool(mi.dwFlags & MONITORINFOF_PRIMARY),
                 "work": (work.left, work.top, work.right, work.bottom),
                 "rect": (rect.left, rect.top, rect.right, rect.bottom),
@@ -770,6 +840,71 @@ def offscreen(hwnd):
 
 # ---------------------------------------------------------------- 窗口
 
+_CLSID_VDM = GUID()
+_CLSID_VDM.Data1 = 0xAA509086
+_CLSID_VDM.Data2 = 0x5CA9
+_CLSID_VDM.Data3 = 0x4C25
+for _i, _b in enumerate((0x8F, 0x95, 0x58, 0x9D, 0x3C, 0x07, 0xB4, 0x8A)):
+    _CLSID_VDM.Data4[_i] = _b
+_IID_VDM = GUID()
+_IID_VDM.Data1 = 0xA5CD92FF
+_IID_VDM.Data2 = 0x29BE
+_IID_VDM.Data3 = 0x454C
+for _i, _b in enumerate((0x8D, 0x04, 0xD8, 0x28, 0x79, 0xFB, 0x3F, 0x1B)):
+    _IID_VDM.Data4[_i] = _b
+
+
+def is_cloaked(hwnd):
+    """窗口是否被 DWM 隐藏（后台 UWP、已关闭的悬浮窗等）。"""
+    if dwmapi is None:
+        return False
+    try:
+        v = wintypes.DWORD(0)
+        hr = dwmapi.DwmGetWindowAttribute(int(hwnd), DWMWA_CLOAKED, byref(v), sizeof(v))
+        return hr == 0 and v.value != 0
+    except Exception:
+        return False
+
+
+_VDM_TLS = threading.local()
+
+
+def _vdm_ptr():
+    """每线程缓存的 IVirtualDesktopManager 指针（创建失败缓存 None，不反复重试）。"""
+    if hasattr(_VDM_TLS, "p"):
+        return _VDM_TLS.p
+    p = None
+    try:
+        try:
+            ole32.CoInitializeEx(None, 0x0)
+        except Exception:
+            pass
+        ptr = c_void_p()
+        hr = ole32.CoCreateInstance(byref(_CLSID_VDM), None, 0x17,
+                                    byref(_IID_VDM), byref(ptr))
+        if hr == 0 and ptr:
+            p = ptr
+    except Exception:
+        p = None
+    _VDM_TLS.p = p
+    return p
+
+
+def is_on_current_virtual_desktop(hwnd):
+    """窗口是否在当前虚拟桌面；接口不可用时按 True 处理（不误伤）。"""
+    p = _vdm_ptr()
+    if not p:
+        return True
+    try:
+        fn = _callvt(p, 3, ctypes.c_long, wintypes.HWND, POINTER(wintypes.BOOL))
+        b = wintypes.BOOL(1)
+        hr = fn(p, int(hwnd), byref(b))
+        return bool(b.value) if hr == 0 else True
+    except Exception:
+        _VDM_TLS.p = None
+        return True
+
+
 def list_windows(exclude_pids=()):
     """枚举有标题的顶层可见窗口。
 
@@ -788,6 +923,8 @@ def list_windows(exclude_pids=()):
                 return True
             ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             if ex & WS_EX_TOOLWINDOW and not (ex & WS_EX_APPWINDOW):
+                return True
+            if is_cloaked(hwnd) or not is_on_current_virtual_desktop(hwnd):
                 return True
 
             pid = wintypes.DWORD()
@@ -860,29 +997,68 @@ def _place_noactivate(hwnd, work, maximize):
         return False
 
 
+def restore_noactivate(hwnd):
+    """把最小化窗口还原，尽量不激活它（不再直接 ShowWindow(SW_RESTORE) 抢焦点）。"""
+    try:
+        prev = int(user32.GetForegroundWindow() or 0)
+        wp = WINDOWPLACEMENT()
+        wp.length = sizeof(WINDOWPLACEMENT)
+        if user32.GetWindowPlacement(hwnd, byref(wp)):
+            wp.showCmd = SW_SHOWNOACTIVATE
+            if user32.SetWindowPlacement(hwnd, byref(wp)) and not user32.IsIconic(hwnd):
+                if prev and prev != int(hwnd) and int(user32.GetForegroundWindow() or 0) == int(hwnd):
+                    try:
+                        user32.SetForegroundWindow(prev)
+                    except Exception:
+                        pass
+                return True
+        user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+        if not user32.IsIconic(hwnd):
+            return True
+        # 最后退路：SW_RESTORE 会激活，随后把前台还给原窗口
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        if prev and prev != int(hwnd) and int(user32.GetForegroundWindow() or 0) == int(hwnd):
+            try:
+                user32.SetForegroundWindow(prev)
+            except Exception:
+                pass
+        return True
+    except Exception:
+        return False
+
+
+def rect_in(rect, work, tol=8):
+    """窗口外框是否完整落在 work 内（四边都不越界）。"""
+    if not rect:
+        return False
+    return (rect[0] >= work[0] - tol and rect[1] >= work[1] - tol and
+            rect[2] <= work[2] + tol and rect[3] <= work[3] + tol)
+
+
+def rect_matches(rect, work, tol=12):
+    """窗口外框是否与 work 基本重合（四边误差 ≤ tol）。"""
+    if not rect:
+        return False
+    return all(abs(int(rect[i]) - int(work[i])) <= tol for i in range(4))
+
+
 def move_to_workarea(hwnd, work, maximize=True):
     """把窗口搬到 work 矩形（l,t,r,b）内并按需最大化。
 
-    已最大化的窗口必须先还原，否则 SetWindowPos 的尺寸会被系统忽略。
-    跨显示器时两块屏 DPI 不同，第一次 SetWindowPos 的尺寸会被按旧 DPI 放大，
-    所以非最大化的情况下连设两次，第二次才落在真实像素上。
+    最小化窗口先无激活还原（restore_noactivate）；已最大化的窗口必须走
+    WINDOWPLACEMENT（见 _place_noactivate），不用 ShowWindow，避免抢前台焦点。
+    跨显示器 DPI 不同，第一次 SetWindowPos 尺寸可能按旧 DPI 放大，所以设两次。
 
-    最大化/已最大化的窗口走 WINDOWPLACEMENT（见 _place_noactivate），
-    不再用 ShowWindow(SW_RESTORE / SW_MAXIMIZE)，避免归位时抢走前台焦点。
-
-    返回是否真的落到了目标区域。以前无条件 return True，导致权限不足
-    （管理员进程的窗口，SetWindowPos 返回 0 / 错误 5）时上层以为移成功了，
-    日志还在报「移动 1 个窗口」。
+    落位后校验完整外框（不只是中心点）：未落进目标区域时再补一次，仍不行就
+    如实返回 False，让上层重试而不是把越界窗口当成「已就位」。
     """
     try:
         if user32.IsIconic(hwnd):
-            # 最小化窗口只能靠 SW_RESTORE 还原（Note: 会激活，属第 2 条待改范围）
-            user32.ShowWindow(hwnd, SW_RESTORE)
+            restore_noactivate(hwnd)
         zoomed = bool(user32.IsZoomed(hwnd))
-
         l, t, r, b = work
+        code = 0
         if zoomed:
-            # 已最大化：不走 SW_RESTORE + SW_MAXIMIZE，直接改还原位置并保持最大化
             ok = _place_noactivate(hwnd, work, maximize)
             code = ctypes.get_last_error()
         else:
@@ -893,21 +1069,50 @@ def move_to_workarea(hwnd, work, maximize=True):
                 if not _place_noactivate(hwnd, work, True):
                     user32.ShowWindow(hwnd, SW_MAXIMIZE)
             else:
-                ok = bool(user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t,
-                                              SWP_NOZORDER | SWP_NOACTIVATE)) or ok
-                code = ctypes.get_last_error() or code
+                user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t,
+                                    SWP_NOZORDER | SWP_NOACTIVATE)
 
         if not ok:
             return _record_move(hwnd, False, code)
-
-        # 系统调用成功也可能被应用立刻改回去，最终以真实位置为准
         rect = window_rect(hwnd)
         if not rect:
             return _record_move(hwnd, False, code)
-        cx = (rect[0] + rect[2]) // 2
-        cy = (rect[1] + rect[3]) // 2
-        inside = (l - 8 <= cx <= r + 8) and (t - 8 <= cy <= b + 8)
-        return _record_move(hwnd, inside, code)
+        good = rect_matches(rect, work) if maximize else rect_in(rect, work)
+        if not good:
+            # 跨 DPI 第二次校正，或应用第一次改回后补一次
+            user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t,
+                                SWP_NOZORDER | SWP_NOACTIVATE)
+            if maximize:
+                _place_noactivate(hwnd, work, True)
+            rect = window_rect(hwnd)
+            good = rect_matches(rect, work) if maximize else rect_in(rect, work)
+        return _record_move(hwnd, good, code)
+    except Exception:
+        return _record_move(hwnd, False)
+
+
+def move_to_rect(hwnd, rect, maximize=False):
+    """把窗口精确摆到 rect（l,t,r,b）；maximize=True 时按该区域最大化。"""
+    try:
+        if maximize:
+            return move_to_workarea(hwnd, rect, True)
+        if user32.IsIconic(hwnd):
+            restore_noactivate(hwnd)
+        l, t, r, b = (int(x) for x in rect)
+        if user32.IsZoomed(hwnd):
+            ok = _place_noactivate(hwnd, (l, t, r, b), False)
+            code = ctypes.get_last_error()
+        else:
+            ok = bool(user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t,
+                                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED))
+            code = ctypes.get_last_error()
+            user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t,
+                                SWP_NOZORDER | SWP_NOACTIVATE)
+        if not ok:
+            return _record_move(hwnd, False, code)
+        after = window_rect(hwnd)
+        good = rect_matches(after, (l, t, r, b), tol=16)
+        return _record_move(hwnd, good, code)
     except Exception:
         return _record_move(hwnd, False)
 
@@ -919,11 +1124,25 @@ def _is_fullscreen_rect(rect, mon_rect, style, tol=4):
     return all(abs(int(rect[i]) - int(mon_rect[i])) <= tol for i in range(4))
 
 
+def _covers_monitor(rect, mon_rect, ratio=0.97):
+    """无标题栏窗口与显示器相交面积是否 ≥ 整屏的 ratio（容错边框全屏）。"""
+    if not rect or not mon_rect:
+        return False
+    iw = min(rect[2], mon_rect[2]) - max(rect[0], mon_rect[0])
+    ih = min(rect[3], mon_rect[3]) - max(rect[1], mon_rect[1])
+    if iw <= 0 or ih <= 0:
+        return False
+    mw = max(1, mon_rect[2] - mon_rect[0])
+    mh = max(1, mon_rect[3] - mon_rect[1])
+    return iw * ih >= mw * mh * ratio
+
+
 def is_fullscreen(hwnd, tol=4):
     """窗口是否处于独占/无边框全屏：无标题栏且外框铺满所在显示器整屏。
 
-    普通最大化窗口带 WS_CAPTION 且只铺到工作区（任务栏之上），不会误判；
-    全屏游戏、F11 浏览器、全屏视频会命中。只读检查，不改动窗口。
+    覆盖两种形态：严格贴满整屏，以及无标题栏、相交面积 ≥97% 的边框全屏。
+    普通最大化窗口带 WS_CAPTION 且只铺到工作区（任务栏之上），不会误判。
+    只读检查，不改动窗口。
     """
     try:
         r = window_rect(hwnd)
@@ -938,7 +1157,11 @@ def is_fullscreen(hwnd, tol=4):
         if not user32.GetMonitorInfoW(hmon, byref(mi)):
             return False
         m = (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom)
-        return _is_fullscreen_rect(r, m, style, tol)
+        if _is_fullscreen_rect(r, m, style, tol):
+            return True
+        if not (int(style) & WS_CAPTION) and _covers_monitor(r, m):
+            return True
+        return False
     except Exception:
         return False
 
@@ -947,9 +1170,11 @@ def move_keep_size(hwnd, work):
     """只把窗口挪到 work 区域中央，保持原尺寸不变。
 
     登录框、确认对话框这类小窗口不该被铺满整屏，挪过去就行。
-    同样返回是否真的落到了目标区域。
+    同样校验完整外框并返回是否落到了目标区域。
     """
     try:
+        if user32.IsIconic(hwnd):
+            restore_noactivate(hwnd)
         r = window_rect(hwnd)
         if not r:
             return _record_move(hwnd, False)
@@ -965,10 +1190,8 @@ def move_keep_size(hwnd, work):
         after = window_rect(hwnd)
         if not after:
             return _record_move(hwnd, False, code)
-        cx = (after[0] + after[2]) // 2
-        cy = (after[1] + after[3]) // 2
-        inside = (l - 8 <= cx <= rr + 8) and (t - 8 <= cy <= b + 8)
-        return _record_move(hwnd, inside, code)
+        good = rect_in(after, work)
+        return _record_move(hwnd, good, code)
     except Exception:
         return _record_move(hwnd, False)
 
@@ -1167,6 +1390,12 @@ class Tray:
                 elif low == WM_LBUTTONUP:
                     self.on_command("show")
                 return 0
+            if msg == WM_HOTKEY:
+                try:
+                    self.on_command(("hotkey", int(wparam)))
+                except Exception:
+                    pass
+                return 0
             if msg == self.taskbar_created:
                 # Explorer 重启后图标会消失，必须重新注册
                 self.icon_ok, self.icon_err = self._add_icon("AutoPlace 运行中")
@@ -1212,6 +1441,28 @@ class Tray:
         if chosen:
             self.on_command(("pick", cmds.get(chosen, "")))
 
+    def register_hotkeys(self, combos):
+        """combos: [(id, modifiers, vk), ...]；被别的程序占用时跳过，不影响运行。"""
+        if not self.hwnd:
+            return []
+        ok_ids = []
+        for hid, mods, vk in combos:
+            try:
+                if user32.RegisterHotKey(self.hwnd, hid, mods | MOD_NOREPEAT, vk):
+                    ok_ids.append(hid)
+            except Exception:
+                pass
+        return ok_ids
+
+    def unregister_hotkeys(self, ids):
+        if not self.hwnd:
+            return
+        for hid in ids or []:
+            try:
+                user32.UnregisterHotKey(self.hwnd, hid)
+            except Exception:
+                pass
+
     def stop(self):
         self.alive = False
         if self.hwnd:
@@ -1240,12 +1491,13 @@ class Tray:
 # ---------------------------------------------------------------- 事件钩子
 
 class ShowHook:
-    """监听顶层窗口显示事件。回调签名 callback(hwnd, event)。
+    """监听顶层窗口显示/标题变化/最小化结束事件。回调签名 callback(hwnd, event)。
 
-    注册两个钩子：
-      EVENT_OBJECT_SHOW       —— 窗口显示
-      EVENT_OBJECT_NAMECHANGE —— 标题变化。有些程序先显示空白窗口、稍后才设标题，
-                                 那一刻 SHOW 已过（且因无标题被丢弃），只靠这条兜住。
+    注册三个钩子：
+      EVENT_OBJECT_SHOW         —— 窗口显示
+      EVENT_OBJECT_NAMECHANGE   —— 标题变化。有些程序先显示空白窗口、稍后才设标题，
+                                   那一刻 SHOW 已过（且因无标题被丢弃），只靠这条兜住。
+      EVENT_SYSTEM_MINIMIZEEND  —— 最小化窗口被还原：之前还原靠 60 秒巡检兜底。
 
     注意：OutOfContext 钩子要求注册线程持续泵消息，所以必须在 Tray.run()
     所在的主线程里创建。
@@ -1256,6 +1508,7 @@ class ShowHook:
         self._proc = EVENTPROC(self._on_event)   # 保住引用
         self.handle = None
         self.handle_name = None
+        self.handle_min = None
 
     def _on_event(self, hook, event, hwnd, id_object, id_child, tid, ts):
         if not hwnd or id_object != OBJID_WINDOW or id_child != 0:
@@ -1275,14 +1528,17 @@ class ShowHook:
             EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, self._proc, 0, 0, flags)
         self.handle_name = user32.SetWinEventHook(
             EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, self._proc, 0, 0, flags)
+        self.handle_min = user32.SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND, None, self._proc, 0, 0, flags)
         return bool(self.handle)
 
     def uninstall(self):
-        for h in (self.handle, self.handle_name):
+        for h in (self.handle, self.handle_name, self.handle_min):
             if h:
                 user32.UnhookWinEvent(h)
         self.handle = None
         self.handle_name = None
+        self.handle_min = None
 
 
 def pump(timeout=0):

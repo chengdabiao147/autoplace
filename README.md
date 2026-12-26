@@ -26,6 +26,13 @@ Windows 10/11 · 纯 Python 标准库 · 零第三方依赖 · MIT
 - **「没配规则的程序」一目了然**：设置页右栏「未配置程序」列出扫描结果和最近打开却没命中规则的真实窗口进程；选好目标屏，保存后自动进入左栏（不会先把未配置项混进配置列）
 - **自动最大化**：可让目标窗口直接铺满目标屏；归位经 `SetWindowPlacement` 完成，不抢当前前台焦点
 - **全屏窗口默认不打扰**：无边框 / 独占全屏窗口、全屏模拟器与全屏视频默认原样不动（避免退出全屏、黑闪）；规则里设 `fullscreen: "move"` 才移动
+- **布局预设**：每条规则可选 `layout`——最大化、铺满工作区、保持尺寸居中、铺满整屏（盖任务栏）、左右/上下半屏、四象限、自定义 `rect`（像素或百分比，如 `[0,0,"50%","100%"]`）；`force_max: true` 可忽略小窗判定强制最大化
+- **规则引擎增强**：`title` / `cmdline` / `path` 支持 `* ? []` 通配；新增窗口类条件 `class`、全局兜底规则 `"*"`、单条规则 `enabled: false` 与 `delay_ms` 延迟生效
+- **更稳的身份识别**：任意 WindowsApps 进程/窗口都会读 AUMID（Win11 商店应用规则可命中）；每 2 秒记录进程表历史，启动器瞬退也能回溯父链
+- **稳定显示器 ID 与回退**：每块屏带 `stable`（`mid:…`）标识，目标可写 `id:mid-…`，换接口重排 `\\.\DISPLAYn` 也不丢；主目标缺失时可用 `fallback` 回退到主屏/副屏
+- **不抢焦点、边界更严**：最小化还原改走 `SetWindowPlacement(SW_SHOWNOACTIVATE)`（失败才退回并归还焦点），并监听最小化结束事件；每次移动后校验窗口四边是否完整落在目标区域，越界会重试并如实报告
+- **规则诊断与诊断包**：设置页「规则诊断」逐个窗口说明命中/未命中原因；「导出诊断包」生成脱敏 JSON（不含路径、标题、程序名）
+- **快捷动作**：`Ctrl+Alt+1/2/3` 把当前窗口送到主屏/副屏/最大化；托盘菜单含「暂停 1 小时」「撤销上次配置修改」，配置每次保存前保留快照可撤销；休眠恢复时不再误判主进程卡死
 - **扫描本机应用**：八个来源合并（运行中 / 手动添加 / 开始菜单 / 桌面快捷方式 / 卸载注册表 / Program Files 浅层 / 其他磁盘浅层 / 系统「所有应用」列表），结果缓存 30 秒，界面里下拉选屏幕即可
 - **手动补充扫描**：列表里找不到的程序，点「添加程序…」填 exe 路径或「添加文件夹…」把整个目录（含子目录里的绿色软件）加进扫描范围，路径记在 `scan_dirs` 里，设置页以标签展示、可随时移除
 - **列表去噪**：来自系统「所有应用」的系统组件与商店应用（约六成扫描项）默认收起，只列桌面软件；需要时勾选「显示系统/商店应用」，状态记在浏览器本地
@@ -204,10 +211,15 @@ python tools/build_exe.py --zip     # 产物：dist/AutoPlace/AutoPlace.exe 与 
 
 | 字段 | 说明 |
 |---|---|
-| `default_target` | 名单外程序的去处：`primary` / `secondary` / `none` / `left` / `right` / `top` / `bottom` / `monitor:N` / `device:\\.\DISPLAY2` |
+| `default_target` | 名单外程序的去处：`primary` / `secondary` / `none` / `left` / `right` / `top` / `bottom` / `monitor:N` / `device:\\.\DISPLAY2` / `id:mid-…`（稳定 ID） |
 | `default_maximize` | 默认是否最大化 |
-| `rules` | 按 exe 文件名匹配（不区分大小写，载入时统一成小写）。`target` 同上；`maximize` 可单独覆盖 |
-| `rules[].title` | 可选，窗口标题包含这段文字才应用该条规则（不区分大小写） |
+| `config_version` | 配置版本（当前 `2`）；旧配置读入时自动补齐，不影响已有规则 |
+| `rules` | 按 exe 文件名匹配（不区分大小写，载入时统一成小写）。`target` 同上；`maximize` 可单独覆盖；键 `"*"` 为全局兜底规则（排在具体规则之后） |
+| `rules[].layout` | 可选布局：`max` / `fill` / `keep`（保持尺寸居中）/ `cover`（铺满整屏含任务栏）/ `left` / `right` / `top` / `bottom` / `topleft` / `topright` / `bottomleft` / `bottomright` / `custom`（配合 `rect: [x,y,w,h]`，像素或 `"50%"`） |
+| `rules[].force_max` | 可选，`true` 时忽略小窗判定，按全屏/布局强制处理 |
+| `rules[].class` | 可选，窗口类名条件（包含或通配，如 `Chrome_WidgetWin_*`） |
+| `rules[].enabled` / `rules[].delay_ms` / `rules[].fallback` | 可选：`enabled: false` 临时停用；`delay_ms` 延迟 1–10000ms 生效；`fallback` 目标屏缺失时回退到 `primary` / `secondary` 等 |
+| `rules[].title` | 可选，窗口标题包含这段文字才应用该条规则（不区分大小写，支持 `* ? []` 通配） |
 | `rules[].cmdline` | 可选，进程命令行包含这段文字才命中（用于区分同一 exe 的不同 profile / 启动参数） |
 | `rules[].path` | 可选，exe 完整路径包含这段文字才命中 |
 | `rules[].small_window` | 可选，`true`/`false` 显式覆盖小窗自动判定 |
@@ -433,7 +445,10 @@ Or double-click `start.bat`. On first run nothing is moved: `default_target` sta
 - `recheck_ms`: two check timestamps (ms, ascending) applied only after a window was actually moved.
 - `small_window_ratio` / `small_window_size`: small-window thresholds; rules may override with `small_window: true/false`.
 - `scan_dirs`: custom scan paths added from the settings page (exe files and/or folders); listed as removable chips there.
-- `rules[].fullscreen`: `skip` (default) / `move` — skip windows that have no title bar and fill their monitor's `rcMonitor` within 4 px; `move` moves them instead.
+- `rules[].fullscreen`: `skip` (default) / `move` — skip windows that have no title bar and fill (≥97% of) their monitor; `move` moves them instead.
+- `rules[].layout`: `max` / `fill` / `keep` / `cover` / `left` / `right` / `top` / `bottom` / `topleft` / `topright` / `bottomleft` / `bottomright` / `custom` (with `rect: [x,y,w,h]`, pixels or `"50%"`); `force_max`, `class` (window class, wildcards allowed), `enabled: false`, `delay_ms`, `fallback` are optional per-rule fields.
+- Global rules: key `"*"` acts as a fallback for every app (evaluated after app-specific rules). Targets also accept `id:mid-…` stable monitor IDs.
+- Monitoring: `window` diagnostics, sanitized diagnostics export, `Ctrl+Alt+1/2/3` quick actions, config undo history (`config.history.json`), and sleep-safe keepalive.
 - After hand-editing, use tray **Reload config** (重新载入配置); no restart needed. Save & apply works too.
 
 ### Keepalive & data files
