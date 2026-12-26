@@ -41,6 +41,8 @@ def main():
         "--icon", str(ROOT / "icon.ico"),
         "--add-data", f"{ROOT / 'ui.html'};.",
         "--add-data", f"{ROOT / 'icon.ico'};.",
+        "--add-data", f"{ROOT / 'icon-paused.ico'};.",
+        "--add-data", f"{ROOT / 'icon-error.ico'};.",
         "--version-file", str(ROOT / "tools" / "version_info.txt"),
         "--distpath", str(dist),
         "--workpath", str(build),
