@@ -135,6 +135,17 @@ class POINT(Structure):
     _fields_ = [("x", c_long), ("y", c_long)]
 
 
+class WINDOWPLACEMENT(Structure):
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", POINT),
+        ("ptMaxPosition", POINT),
+        ("rcNormalPosition", RECT),
+    ]
+
+
 class MONITORINFOEXW(Structure):
     _fields_ = [
         ("cbSize", wintypes.DWORD),
@@ -304,6 +315,10 @@ user32.IsZoomed.argtypes = [wintypes.HWND]
 user32.IsZoomed.restype = wintypes.BOOL
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
+user32.GetWindowPlacement.argtypes = [wintypes.HWND, POINTER(WINDOWPLACEMENT)]
+user32.GetWindowPlacement.restype = wintypes.BOOL
+user32.SetWindowPlacement.argtypes = [wintypes.HWND, POINTER(WINDOWPLACEMENT)]
+user32.SetWindowPlacement.restype = wintypes.BOOL
 user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
 user32.MonitorFromWindow.restype = wintypes.HMONITOR
 user32.IsWindow.argtypes = [wintypes.HWND]
@@ -331,6 +346,8 @@ user32.TrackPopupMenu.argtypes = [wintypes.HMENU, ctypes.c_uint, c_int, c_int, c
 user32.TrackPopupMenu.restype = c_int
 user32.DestroyMenu.argtypes = [wintypes.HMENU]
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
 
 user32.GetMessageW.argtypes = [POINTER(MSG), wintypes.HWND, ctypes.c_uint, ctypes.c_uint]
 user32.GetMessageW.restype = c_int
@@ -815,6 +832,34 @@ def _record_move(hwnd, ok, code=0):
     return ok
 
 
+def _place_noactivate(hwnd, work, maximize):
+    """把还原位置设到 work 并按需最大化，全程不激活窗口。
+
+    不能走 ShowWindow(SW_RESTORE/SW_MAXIMIZE)：这两个都会把窗口激活成前台，
+    自动归位时就会把用户正在用的窗口焦点抢走。改用 WINDOWPLACEMENT：
+    只改 rcNormalPosition 与 showCmd，系统直接重排，不动前台。
+    """
+    try:
+        prev_fg = int(user32.GetForegroundWindow() or 0)
+        wp = WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+        if not user32.GetWindowPlacement(hwnd, byref(wp)):
+            return False
+        wp.rcNormalPosition = RECT(int(work[0]), int(work[1]), int(work[2]), int(work[3]))
+        wp.showCmd = SW_MAXIMIZE if maximize else SW_SHOWNORMAL
+        ok = bool(user32.SetWindowPlacement(hwnd, byref(wp)))
+        if ok and prev_fg and prev_fg != int(hwnd):
+            # 普通窗口→最大化 这一步系统可能顺手激活窗口；把前台还给原窗口
+            if int(user32.GetForegroundWindow() or 0) == int(hwnd):
+                try:
+                    user32.SetForegroundWindow(prev_fg)
+                except Exception:
+                    pass
+        return ok
+    except Exception:
+        return False
+
+
 def move_to_workarea(hwnd, work, maximize=True):
     """把窗口搬到 work 矩形（l,t,r,b）内并按需最大化。
 
@@ -822,26 +867,35 @@ def move_to_workarea(hwnd, work, maximize=True):
     跨显示器时两块屏 DPI 不同，第一次 SetWindowPos 的尺寸会被按旧 DPI 放大，
     所以非最大化的情况下连设两次，第二次才落在真实像素上。
 
+    最大化/已最大化的窗口走 WINDOWPLACEMENT（见 _place_noactivate），
+    不再用 ShowWindow(SW_RESTORE / SW_MAXIMIZE)，避免归位时抢走前台焦点。
+
     返回是否真的落到了目标区域。以前无条件 return True，导致权限不足
     （管理员进程的窗口，SetWindowPos 返回 0 / 错误 5）时上层以为移成功了，
     日志还在报「移动 1 个窗口」。
     """
     try:
         if user32.IsIconic(hwnd):
+            # 最小化窗口只能靠 SW_RESTORE 还原（Note: 会激活，属第 2 条待改范围）
             user32.ShowWindow(hwnd, SW_RESTORE)
-        if user32.IsZoomed(hwnd):
-            user32.ShowWindow(hwnd, SW_RESTORE)
+        zoomed = bool(user32.IsZoomed(hwnd))
 
         l, t, r, b = work
-        flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
-        ok = bool(user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t, flags))
-        code = ctypes.get_last_error()
-        if maximize:
-            user32.ShowWindow(hwnd, SW_MAXIMIZE)
+        if zoomed:
+            # 已最大化：不走 SW_RESTORE + SW_MAXIMIZE，直接改还原位置并保持最大化
+            ok = _place_noactivate(hwnd, work, maximize)
+            code = ctypes.get_last_error()
         else:
-            ok = bool(user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t,
-                                          SWP_NOZORDER | SWP_NOACTIVATE)) or ok
-            code = ctypes.get_last_error() or code
+            flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+            ok = bool(user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t, flags))
+            code = ctypes.get_last_error()
+            if maximize:
+                if not _place_noactivate(hwnd, work, True):
+                    user32.ShowWindow(hwnd, SW_MAXIMIZE)
+            else:
+                ok = bool(user32.SetWindowPos(hwnd, c_void_p(0), l, t, r - l, b - t,
+                                              SWP_NOZORDER | SWP_NOACTIVATE)) or ok
+                code = ctypes.get_last_error() or code
 
         if not ok:
             return _record_move(hwnd, False, code)
