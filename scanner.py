@@ -1,17 +1,25 @@
 """应用扫描：把本机能找到的软件列出来，供用户配置主屏/副屏。
 
-四个来源（全部零依赖）：
+七个来源（全部零依赖）：
 1. 正在运行的窗口 —— 最准，能拿到真实 exe 路径
 2. 开始菜单 .lnk —— COM IShellLink 解析；失败再用手写二进制解析兜底
 3. 注册表 Uninstall —— 只保留像"能开窗口的应用"的项，安装包/运行库全部过滤
 4. shell:AppsFolder —— Windows「所有应用」列表，覆盖最广（Win32 + 商店应用）
+5. 桌面快捷方式（当前用户 + 公共桌面）—— 只把快捷方式放在桌面的绿色软件靠这个
+6. Program Files / Program Files (x86) 浅层扫描 —— 只挑目录名与主程序同名的 exe，
+   作为兜底，避免把安装目录里成百上千个辅助程序全倒出来
+7. 非系统盘（D:、E: 等固定盘）浅层扫描 —— 绿色免安装软件常整个放在 D:\\xxx，
+   盘根下 2 层按主程序启发式挑；盘上的 Program Files 目录也一并扫
 
-绿色免安装软件（既没快捷方式、当前也没运行）扫不到，这是 Windows 本身的限制。
+绿色免安装软件若不在其他盘、不在桌面、既没快捷方式、当前也没运行，仍扫不到
+（Windows 本身的限制）。设置页「添加程序 / 添加文件夹」会把路径记进配置
+scan_dirs，由第八个来源 from_custom_dirs 手动兜底。
 """
 
 import ctypes
 import os
 import re
+import string
 import winreg
 from ctypes import byref, c_void_p, POINTER
 from pathlib import Path
@@ -99,6 +107,20 @@ START_MENU_DIRS = [
     Path(os.environ.get("ProgramData", "")) / "Microsoft/Windows/Start Menu/Programs",
 ]
 
+# 桌面快捷方式：用户桌面 + 公共桌面
+DESKTOP_DIRS = [
+    Path(os.environ.get("USERPROFILE", "")) / "Desktop",
+    Path(os.environ.get("PUBLIC", "")) / "Desktop",
+]
+
+# Program Files 扫描时直接跳过的系统/运行库目录（这些不是用户要摆窗口的应用）
+PF_SKIP_DIR_WORDS = (
+    "common files", "windows", "microsoft", "dotnet", "installshield",
+    "uninstall", "reference assemblies", "msbuild", "internet explorer",
+    "hyper-v", "wsl", "ruxim", "nortoninstaller", "modifiablewindowsapps",
+    "windowsapps",
+)
+
 UNINSTALL_KEYS = [
     (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
     (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
@@ -129,7 +151,8 @@ SKIP_EXE_WORDS = (
     "updater", "update", "vcredist", "vc_redist", "wusa", "msiexec",
     "svc", "service", "daemon", "crash", "telemetry", "broker",
     "sandbox", "helper", "patch", "hotfix", "regsvr", "unpack",
-    "diagnostic",
+    "diagnostic", "wizard", "reporter", "report", "sysinfo",
+    "sharetarget", "createdump", "renamer",
 )
 
 # 注册表里标志为「系统组件 / 补丁 / 子安装项」的键，没有独立可启动窗口
@@ -333,6 +356,379 @@ def from_start_menu():
     return out
 
 
+def from_desktop():
+    """桌面快捷方式（用户桌面 + 公共桌面），以及直接放在桌面上的 exe。
+
+    不少绿色软件只往桌面丢一个 .lnk，开始菜单和注册表里都没有，这里能补上。
+    """
+    out = []
+    seen = set()
+    for d in DESKTOP_DIRS:
+        if not d.is_dir():
+            continue
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            continue
+        for f in entries:
+            key = str(f).lower()
+            if key in seen or not f.is_file():
+                continue
+            seen.add(key)
+            suffix = f.suffix.lower()
+            if suffix == ".lnk":
+                if _should_skip(f.stem):
+                    continue
+                target = _read_lnk_target(f)
+                if not target or not target.lower().endswith(".exe"):
+                    continue
+                if _should_skip_path(target) or not os.path.exists(target):
+                    continue
+                out.append({
+                    "exe": os.path.basename(target).lower(),
+                    "name": f.stem.strip(),
+                    "path": target,
+                    "running": False,
+                    "source": "desktop",
+                })
+            elif suffix == ".exe":
+                target = str(f)
+                if _should_skip(f.stem) or _should_skip_path(target):
+                    continue
+                out.append({
+                    "exe": f.name.lower(),
+                    "name": _pretty_from_exe(f.name),
+                    "path": target,
+                    "running": False,
+                    "source": "desktop",
+                })
+    return out
+
+
+def _norm_app_name(name):
+    """归一化应用/目录名：去掉大小写、空格、符号，只留字母数字和汉字。"""
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (name or "").lower())
+
+
+def pick_main_exes(folder_name, exe_names):
+    """从某个目录的文件名里挑出「看起来是主程序」的那些 exe。
+
+    判定（归一化后互相包含即可）：exe 去扩展名与目录名相同/以目录名开头
+    （MediaPlayer\\MediaPlayer64.exe）、目录名以 exe 名开头（video\\VideoTool.exe）、
+    或以 exe 名结尾（MySuite\\suite.exe）。安装目录里成堆的 helper / hook /
+    updater 名字对不上目录名，自然被筛掉。
+    """
+    folder = _norm_app_name(folder_name)
+    if not folder:
+        return []
+    out = []
+    for n in exe_names:
+        if not n.lower().endswith(".exe"):
+            continue
+        stem = _norm_app_name(n[:-4])
+        if not stem:
+            continue
+        if (stem.startswith(folder) or folder.endswith(stem)
+                or (len(stem) >= 4 and folder.startswith(stem))):
+            out.append(n)
+    return out
+
+
+def pick_best_main_exe(folder_name, exe_names):
+    """从一个目录的 exe 里挑出唯一的最佳主程序（没有像样的就返回 None）。
+
+    优先级：与目录名完全相同 > 以目录名开头（越短越像主程序，如
+    ZipTool.exe 优先于 ZipToolMgrTray.exe）> 目录名以 exe 开头/结尾
+    （video\\VideoTool.exe、MySuite\\suite.exe）。
+    """
+    folder = _norm_app_name(folder_name)
+    if not folder:
+        return None
+    best = None
+    for n in exe_names:
+        if not n.lower().endswith(".exe"):
+            continue
+        stem = _norm_app_name(n[:-4])
+        if not stem:
+            continue
+        if stem == folder:
+            rank = 0
+        elif folder.endswith(stem) and len(stem) >= 4:
+            rank = 1
+        elif stem.startswith(folder):
+            rank = 2
+        elif len(stem) >= 4 and folder.startswith(stem):
+            rank = 3
+        else:
+            continue
+        key = (rank, len(stem), n.lower())
+        if best is None or key < best[0]:
+            best = (key, n)
+    return best[1] if best else None
+
+
+def _scan_roots(roots, max_depth, source, skip_dirs=()):
+    """浅扫一组根目录，按主程序启发式挑 exe。
+
+    向下走 max_depth 层（相对根目录），跳过系统/运行库目录；每个目录
+    用 pick_main_exes 按所在目录名挑主程序。
+    """
+    seen = {}
+    skip_low = tuple(w.lower() for w in skip_dirs)
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        base = Path(root)
+        base_depth = len(base.parts)
+        for dirpath, dirnames, filenames in os.walk(root):
+            p = Path(dirpath)
+            depth = len(p.parts) - base_depth
+            if depth >= max_depth:
+                dirnames[:] = []
+            dirnames[:] = [
+                d for d in dirnames
+                if not _should_skip(d)
+                and not any(w in d.lower() for w in PF_SKIP_DIR_WORDS)
+                and not any(d.lower() == w or d.lower().startswith(w) for w in skip_low)
+            ]
+            if depth == 0:
+                continue
+            exes = [f for f in filenames if f.lower().endswith(".exe")]
+            if not exes:
+                continue
+            exes = [f for f in exes if not _should_skip_path(str(p / f))]
+            if not exes:
+                continue
+            best = pick_best_main_exe(p.name, exes)
+            for fname in ([best] if best else []):
+                full = str(p / fname)
+                key = fname.lower()
+                old = seen.get(key)
+                if old is not None and len(old["path"]) <= len(full):
+                    continue
+                seen[key] = {
+                    "exe": key,
+                    "name": _pretty_from_exe(fname),
+                    "path": full,
+                    "running": False,
+                    "source": source,
+                }
+    return list(seen.values())
+
+
+def from_program_files(max_depth=3):
+    """浅扫 Program Files / Program Files (x86)，兜底补上开始菜单和注册表都没登记的软件。
+
+    只向下走 max_depth 层（相对 Program Files，如 OtherCo\\MediaPlayer 是 2 层），
+    跳过系统/运行库目录，并且只保留 pick_main_exes 认作主程序的 exe。
+    """
+    roots = [os.environ.get("ProgramFiles", r"C:\Program Files"),
+             os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")]
+    return _scan_roots(roots, max_depth, "programfiles")
+
+
+# 其他盘根目录下不用扫的系统/缓存目录（按前缀匹配，忽略大小写）
+OTHER_DRIVE_SKIP = (
+    "$recycle.bin", "system volume information", "windows", "programdata",
+    "users", "perflogs", "recovery", "msocache", "config.msi",
+    "documents and settings", "found.000", "$windows.~bt", "$winreagent",
+    "program files", "program files (x86)",
+)
+
+
+def _fixed_drive_roots():
+    """所有固定本地磁盘（盘符根，如 D:\\、E:\\）——排除系统盘、可移动盘和网络盘。"""
+    sysdrive = os.environ.get("SystemDrive", "C:").rstrip("\\").lower()
+    out = []
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+        k32.GetDriveTypeW.restype = ctypes.c_uint
+    except Exception:
+        k32 = None
+    for letter in string.ascii_uppercase:
+        root = f"{letter}:\\"
+        if not os.path.exists(root) or f"{letter}:".lower() == sysdrive:
+            continue
+        if k32 is not None:
+            try:
+                if k32.GetDriveTypeW(root) != 3:    # DRIVE_FIXED
+                    continue
+            except Exception:
+                continue
+        out.append(root)
+    return out
+
+
+def _scan_app_dirs(app_root, max_depth, skip_dirs=()):
+    """扫描一个「应用集合目录」（如 D:\\ 或 D:\\Program Files）。
+
+    按第一层子目录分组：组名就是应用名，组内 ≤max_depth 层的 exe 里用
+    pick_main_exes 按组名挑主程序。这样 D:\\video\\VideoTool.exe、
+    D:\\MySuite\\MySuite\\suite.exe 能扫到，而辅助子目录里的 elevate、
+    createdump 之类因为名字对不上组名被自然滤掉。
+    """
+    out = {}
+    if not app_root or not os.path.isdir(app_root):
+        return []
+    skip_low = tuple(w.lower() for w in skip_dirs)
+    try:
+        entries = sorted(os.scandir(app_root), key=lambda e: e.name.lower())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        low = entry.name.lower()
+        if _should_skip(entry.name):
+            continue
+        if any(w in low for w in PF_SKIP_DIR_WORDS):
+            continue
+        if any(low == w or low.startswith(w) for w in skip_low):
+            continue
+        exes = []
+        base = Path(entry.path)
+        base_depth = len(base.parts)
+        for dirpath, dirnames, filenames in os.walk(entry.path):
+            p = Path(dirpath)
+            depth = len(p.parts) - base_depth
+            if depth >= max_depth:
+                dirnames[:] = []
+            dirnames[:] = [
+                d for d in dirnames
+                if not _should_skip(d)
+                and not any(w in d.lower() for w in PF_SKIP_DIR_WORDS)
+            ]
+            for f in filenames:
+                if f.lower().endswith(".exe"):
+                    full = str(p / f)
+                    if not _should_skip_path(full):
+                        exes.append(full)
+        if not exes:
+            continue
+        by_name = {}
+        for full in exes:
+            nm = os.path.basename(full).lower()
+            if nm not in by_name or len(full) < len(by_name[nm]):
+                by_name[nm] = full
+        for fname in ([pick_best_main_exe(entry.name, list(by_name.keys()))] if by_name else []):
+            if not fname:
+                continue
+            full = by_name.get(fname.lower())
+            if not full:
+                continue
+            key = os.path.basename(full).lower()
+            if key not in out or len(full) < len(out[key]):
+                out[key] = full
+    items = []
+    for key, full in out.items():
+        items.append({
+            "exe": key,
+            "name": _pretty_from_exe(key),
+            "path": full,
+            "running": False,
+            "source": "otherdrives",
+        })
+    return items
+
+
+def from_other_drives():
+    """非系统盘浅扫（D:、E: 等）：绿色免安装软件很多整个装在 D:\\xxx 这类目录。
+
+    盘根下 2 层 + 盘上的 Program Files(x86) 3 层，按第一层目录名挑主程序。
+    """
+    out = []
+    for drive in _fixed_drive_roots():
+        out.extend(_scan_app_dirs(drive, 2, OTHER_DRIVE_SKIP))
+        for sub in ("Program Files", "Program Files (x86)"):
+            out.extend(_scan_app_dirs(os.path.join(drive, sub), 3))
+    return out
+
+
+def _pick_custom_main(folder_path, exe_fullpaths):
+    """手动添加的目录里挑主程序：名字对得上目录名优先，否则取体积最大的。"""
+    names = [os.path.basename(x) for x in exe_fullpaths]
+    best = pick_best_main_exe(os.path.basename(folder_path), names)
+    if best:
+        for p in exe_fullpaths:
+            if os.path.basename(p) == best:
+                return p
+    try:
+        return max(exe_fullpaths, key=lambda p: os.path.getsize(p))
+    except OSError:
+        return exe_fullpaths[0]
+
+
+def from_custom_dirs(dirs):
+    """手动添加的来源（设置页「添加程序 / 添加文件夹」）：
+
+    - 直接给 exe 路径：原样收下（用户自己指的，不按名称黑名单筛掉）
+    - 给文件夹：根目录下有 exe 就只认这个程序；否则当作应用集合目录，
+      逐个第一层子目录挑一个主程序（名称对不上时取体积最大的 exe）
+    """
+    seen = {}
+
+    def add(full):
+        key = os.path.basename(full).lower()
+        if not key or key in seen:
+            return
+        seen[key] = {
+            "exe": key,
+            "name": _pretty_from_exe(key),
+            "path": full,
+            "running": False,
+            "source": "custom",
+        }
+
+    for raw in dirs or []:
+        if not isinstance(raw, str):
+            continue
+        path = os.path.expandvars(raw.strip().strip('"')).rstrip("\\/")
+        if not path:
+            continue
+        if os.path.isfile(path):
+            if path.lower().endswith(".exe"):
+                add(path)
+            continue
+        if not os.path.isdir(path):
+            continue
+        try:
+            root_exes = [
+                os.path.join(path, f) for f in sorted(os.listdir(path))
+                if f.lower().endswith(".exe")
+                and os.path.isfile(os.path.join(path, f))
+                and not _should_skip_path(os.path.join(path, f))
+            ]
+        except OSError:
+            root_exes = []
+        if root_exes:
+            add(_pick_custom_main(path, root_exes))
+            continue
+        try:
+            subs = sorted((e for e in os.scandir(path) if e.is_dir()),
+                          key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        for entry in subs:
+            if _should_skip(entry.name):
+                continue
+            exes = []
+            base = Path(entry.path)
+            base_depth = len(base.parts)
+            for dirpath, dirnames, filenames in os.walk(entry.path):
+                p = Path(dirpath)
+                if len(p.parts) - base_depth >= 2:
+                    dirnames[:] = []
+                for f in filenames:
+                    if f.lower().endswith(".exe"):
+                        full = str(p / f)
+                        if not _should_skip_path(full):
+                            exes.append(full)
+            if exes:
+                add(_pick_custom_main(entry.path, exes))
+    return list(seen.values())
+
+
 def from_uninstall_registry():
     out = []
     for hive, sub in UNINSTALL_KEYS:
@@ -519,16 +915,21 @@ def _should_skip_path(path):
     stem = base.rsplit(".", 1)[0]
     if any(w in stem for w in SKIP_EXE_WORDS):
         return True
+    # 中文等名称特征（卸载 / 帮助 / 更新）同样按名字过滤
+    if _should_skip(stem):
+        return True
     return False
 
 
-def scan_all():
-    """合并四个来源，按 exe 去重。
+def scan_all(custom_dirs=None):
+    """合并八个来源，按 exe 去重。
 
-    去重优先级：running > startmenu > registry > apps（名字取更完整的那个）。
-    返回按「运行中优先、名称排序」的列表。
+    custom_dirs 是配置里的 scan_dirs（用户手动添加的程序/文件夹）。
+    去重优先级：running > custom > startmenu > desktop > registry > programfiles
+    > otherdrives > apps（名字取更完整的那个）。返回按「运行中优先、名称排序」的列表。
     """
-    priority = {"running": 0, "startmenu": 1, "registry": 2, "apps": 3}
+    priority = {"running": 0, "custom": 1, "startmenu": 2, "desktop": 3,
+                "registry": 4, "programfiles": 5, "otherdrives": 6, "apps": 7}
     merged = {}
 
     try:
@@ -537,8 +938,10 @@ def scan_all():
         pass
 
     try:
-        sources = (from_running_windows() + from_start_menu()
-                   + from_uninstall_registry() + from_apps_folder())
+        sources = (from_running_windows() + from_start_menu() + from_desktop()
+                   + from_uninstall_registry() + from_program_files()
+                   + from_other_drives() + from_apps_folder()
+                   + from_custom_dirs(custom_dirs))
         for item in sources:
             key = item["exe"]
             old = merged.get(key)
@@ -559,6 +962,7 @@ def scan_all():
         except Exception:
             pass
 
+    # 规则里写的 exe 名可能与来源大小写不同；旧版全部小写过，这里统一小写
     items = list(merged.values())
     items.sort(key=lambda x: (not x["running"], x["name"].lower()))
     return items

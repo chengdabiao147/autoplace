@@ -7,6 +7,8 @@
     python -m unittest discover -s tools -p "test_logic.py"
 """
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -128,6 +130,17 @@ class RuleNormalizeTest(unittest.TestCase):
     def test_non_dict(self):
         self.assertEqual(autoplace._normalize_rules(None), {})
         self.assertEqual(autoplace._normalize_rules([1, 2]), {})
+
+    def test_default_target_dropped_not_kept_invalid(self):
+        # 界面「默认」= 跟随全局默认，不能把无效字符串 default 写进规则
+        out = autoplace._normalize_rules({
+            "a.exe": {"target": "default"},
+            "b.exe": {"target": " Default ", "maximize": True},
+            "c.exe": {"target": "device:\\\\.\\DISPLAY2"},
+        })
+        self.assertEqual(out["a.exe"], {})
+        self.assertEqual(out["b.exe"], {"maximize": True})
+        self.assertEqual(out["c.exe"], {"target": "device:\\\\.\\display2"})
 
     def test_rules_for(self):
         rules = {"a.exe": {"target": "primary"},
@@ -313,6 +326,315 @@ class ConfigMergeTest(unittest.TestCase):
         self.assertEqual(autoplace._normalize_recheck(None), [120, 900])
         cfg = autoplace._merge_config(base, {"recheck_ms": [10, 20]})
         self.assertEqual(cfg["recheck_ms"], [120, 900])
+
+
+class OrphanAliveTest(unittest.TestCase):
+    def _engine(self):
+        e = autoplace.Engine.__new__(autoplace.Engine)
+        e.orphans = {}
+        e.orphans_lock = threading.Lock()
+        return e
+
+    def test_sweep_keeps_orphan_alive_without_counting(self):
+        e = self._engine()
+        e._note_orphan("a.exe", "a.exe", "", "A", count=True)
+        old = time.time() - 7200
+        e.orphans["a.exe"]["ts"] = old
+        e.orphans["a.exe"]["alive"] = old
+        # 巡检：只保活，不加次数
+        e._note_orphan("a.exe", "a.exe", "", "A", count=False)
+        out = e.orphan_list(ttl=3600)
+        self.assertEqual([o["key"] for o in out], ["a.exe"])
+        self.assertEqual(out[0]["count"], 1)
+        # 窗口关掉、巡检也停了超过 TTL 才过期
+        e.orphans["a.exe"]["alive"] = old
+        self.assertEqual(e.orphan_list(ttl=3600), [])
+
+
+class ScannerSourcesTest(unittest.TestCase):
+    def test_pick_main_exes(self):
+        import scanner
+        for folder, exes in [
+            ("MediaPlayer", ["MediaPlayer64.exe", "TrayHelper.exe", "KillPlayer64.exe"]),
+            ("ToolsBox2025", ["ToolsBox2025.exe", "helper.exe"]),
+            ("DemoSafe", ["DemoSafe.exe", "GuardTray.exe"]),
+        ]:
+            picked = scanner.pick_main_exes(folder, exes)
+            self.assertIn(exes[0], picked)
+            self.assertNotIn(exes[-1], picked)
+        # 目录名与 exe 对不上时不要乱捡
+        self.assertEqual(scanner.pick_main_exes("OtherCo", ["MediaPlayer64.exe"]), [])
+        self.assertEqual(scanner.pick_main_exes("", ["a.exe"]), [])
+
+    def test_pick_best_main_exe(self):
+        import scanner
+        self.assertEqual(scanner.pick_best_main_exe(
+            "ZipTool", ["ZipTool.exe", "ZipToolMgrTray.exe", "ZipToolInst.exe"]), "ZipTool.exe")
+        self.assertEqual(scanner.pick_best_main_exe(
+            "MySuite", ["suite.exe", "MySuiteWebbrowser.exe"]), "suite.exe")
+        self.assertEqual(scanner.pick_best_main_exe(
+            "video", ["VideoTool.exe"]), "VideoTool.exe")
+        self.assertEqual(scanner.pick_best_main_exe(
+            "MediaPlayer", ["MediaPlayer64.exe", "TrayHelper.exe"]), "MediaPlayer64.exe")
+        self.assertIsNone(scanner.pick_best_main_exe("OtherCo", ["MediaPlayer64.exe"]))
+        self.assertIsNone(scanner.pick_best_main_exe("", ["a.exe"]))
+
+    def test_other_drives_scan(self):
+        import scanner
+        import tempfile
+        import os
+        tmp = tempfile.mkdtemp(prefix="ap_drv_", dir=str(ROOT))
+        try:
+            def mk(rel, name):
+                d = Path(tmp) / rel
+                d.mkdir(parents=True, exist_ok=True)
+                (d / name).write_bytes(b"MZ")
+            mk("DemoApp", "demoapp.exe")
+            mk("MySuite/MySuite", "suite.exe")
+            mk("MySuite/MySuite", "MySuiteWebbrowser.exe")
+            mk("GameHub/bin", "gamehubhelper.exe")
+            (Path(tmp) / "GameHub").mkdir(exist_ok=True)
+            (Path(tmp) / "GameHub" / "gamehub.exe").write_bytes(b"MZ")
+            mk("$RECYCLE.BIN", "recycled.exe")
+            items = scanner._scan_app_dirs(tmp, 2, scanner.OTHER_DRIVE_SKIP)
+            exes = {x["exe"] for x in items}
+            self.assertIn("demoapp.exe", exes)
+            self.assertIn("suite.exe", exes)
+            self.assertNotIn("mysuitewebbrowser.exe", exes)   # 同前缀子模块不要
+            self.assertIn("gamehub.exe", exes)
+            self.assertNotIn("recycled.exe", exes)             # 回收站跳过
+            self.assertTrue(all(x["source"] == "otherdrives" for x in items))
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_program_files_scan(self):
+        import scanner
+        import tempfile
+        import os
+        tmp = tempfile.mkdtemp(prefix="ap_pf_", dir=str(ROOT))
+        try:
+            good = Path(tmp) / "MediaPlayer"
+            good.mkdir()
+            (good / "MediaPlayer64.exe").write_bytes(b"MZ")
+            (good / "TrayHelper.exe").write_bytes(b"MZ")
+            junk = Path(tmp) / "Windows Mail"
+            junk.mkdir()
+            (junk / "WindowsMail.exe").write_bytes(b"MZ")
+            old = (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"))
+            os.environ["ProgramFiles"] = tmp
+            os.environ["ProgramFiles(x86)"] = os.path.join(tmp, "none")
+            try:
+                items = scanner.from_program_files()
+            finally:
+                if old[0] is None:
+                    os.environ.pop("ProgramFiles", None)
+                else:
+                    os.environ["ProgramFiles"] = old[0]
+                os.environ["ProgramFiles(x86)"] = old[1] or ""
+            exes = {x["exe"] for x in items}
+            self.assertIn("mediaplayer64.exe", exes)
+            self.assertNotIn("desktophook.exe", exes)
+            self.assertNotIn("windowsmail.exe", exes)   # 系统目录跳过
+            self.assertTrue(all(x["source"] == "programfiles" for x in items))
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_desktop_scan(self):
+        import scanner
+        import tempfile
+        import os
+        tmp = tempfile.mkdtemp(prefix="ap_desk_", dir=str(ROOT))
+        try:
+            (Path(tmp) / "GreenTool.exe").write_bytes(b"MZ")
+            (Path(tmp) / "uninstall.exe").write_bytes(b"MZ")
+            (Path(tmp) / "note.txt").write_text("x", encoding="utf-8")
+            old = scanner.DESKTOP_DIRS
+            scanner.DESKTOP_DIRS = [Path(tmp)]
+            try:
+                items = scanner.from_desktop()
+            finally:
+                scanner.DESKTOP_DIRS = old
+            exes = {x["exe"] for x in items}
+            self.assertEqual(exes, {"greentool.exe"})
+            self.assertEqual(items[0]["source"], "desktop")
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class CustomScanTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="ap_custom_", dir=str(ROOT))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_custom_dirs_sources(self):
+        import scanner
+        from pathlib import Path
+        root = Path(self.tmp)
+        # 直接指定的 exe：原样收录
+        direct = root / "direct.exe"
+        direct.write_bytes(b"MZ")
+        # 单程序目录：根下 exe 只认一个主程序（体积大的/名字对得上的）
+        app = root / "HappyGame" / "GameNew"
+        app.mkdir(parents=True)
+        (app / "GameMain.exe").write_bytes(b"MZ" * 10)
+        (app / "helper.exe").write_bytes(b"MZ")
+        # 目录名对不上：只有一个像样的 exe 时取体积最大
+        weird = root / "1"
+        weird.mkdir()
+        (weird / "NoteApp.exe").write_bytes(b"MZ" * 5)
+        (weird / "updater.exe").write_bytes(b"MZ")
+        # 应用集合目录：子目录各自挑主程序
+        coll = root / "Games"
+        (coll / "VideoTool").mkdir(parents=True)
+        (coll / "VideoTool" / "VideoTool.exe").write_bytes(b"MZ")
+        (coll / "VideoTool" / "ffmpeg.exe").write_bytes(b"MZ" * 99)
+        # 不存在的路径直接忽略
+        items = scanner.from_custom_dirs([
+            str(direct), str(app), str(weird), str(coll),
+            str(root / "missing"), str(root / "note.txt"), "", 123,
+        ])
+        exes = {x["exe"] for x in items}
+        self.assertIn("direct.exe", exes)
+        self.assertIn("gamemain.exe", exes)
+        self.assertNotIn("helper.exe", exes)
+        self.assertIn("noteapp.exe", exes)
+        self.assertIn("videotool.exe", exes)
+        self.assertNotIn("ffmpeg.exe", exes)
+        self.assertTrue(all(x["source"] == "custom" for x in items))
+        # 去重：同一 exe 多个来源只留一条
+        dup = scanner.from_custom_dirs([str(direct), str(root)])
+        self.assertEqual(len([x for x in dup if x["exe"] == "direct.exe"]), 1)
+
+
+class RecentEventsTest(unittest.TestCase):
+    def test_tail_lines_and_truncation(self):
+        import tempfile
+        from pathlib import Path
+        tmp = tempfile.mkdtemp(prefix="ap_evt_", dir=str(ROOT))
+        try:
+            p = Path(tmp) / "events.log"
+            self.assertEqual(autoplace.read_recent_events(path=str(p)), [])
+            lines = [f"line {i} 中文" for i in range(40)]
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            tail = autoplace.read_recent_events(limit=5, path=str(p))
+            self.assertEqual(tail, lines[-5:])
+            # 读取窗口很小：不要因为截断把半截行当成正常记录
+            small = autoplace.read_recent_events(limit=50, path=str(p), max_bytes=40)
+            self.assertTrue(small)
+            self.assertTrue(all("line " in x for x in small))
+            self.assertNotIn(small[0], [])   # 有内容
+            self.assertTrue(str(p) and small[-1].startswith("line 3"))
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class UserMovedPersistTest(unittest.TestCase):
+    def _engine(self):
+        e = autoplace.Engine.__new__(autoplace.Engine)
+        e.user_moved_keys = {}
+        e._moved_save_ts = 0.0
+        return e
+
+    def test_old_entries_kept_and_capped(self):
+        import tempfile
+        from pathlib import Path
+        tmp = tempfile.mkdtemp(prefix="ap_moved_", dir=str(ROOT))
+        old_file = autoplace.USER_MOVED_FILE
+        try:
+            autoplace.USER_MOVED_FILE = str(Path(tmp) / "user_moved.json")
+            e = self._engine()
+            very_old = time.time() - 400 * 86400   # 远超原来的 30 天 TTL
+            e.user_moved_keys = {f"app{i}.exe|t": very_old + i for i in range(205)}
+            e._save_user_moved()
+            self.assertEqual(len(e.user_moved_keys), 200)   # 只留最新 200 条
+            self.assertIn("app204.exe|t", e.user_moved_keys)
+            self.assertNotIn("app0.exe|t", e.user_moved_keys)
+            # 重新载入：很旧的记录也必须还在（永久有效，直到托盘清除）
+            e2 = self._engine()
+            e2._load_user_moved()
+            self.assertEqual(len(e2.user_moved_keys), 200)
+            self.assertAlmostEqual(e2.user_moved_keys["app204.exe|t"], very_old + 204)
+            # 文件损坏不崩
+            Path(autoplace.USER_MOVED_FILE).write_text("{bad", encoding="utf-8")
+            e3 = self._engine()
+            e3._load_user_moved()
+            self.assertEqual(e3.user_moved_keys, {})
+        finally:
+            autoplace.USER_MOVED_FILE = old_file
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ScanDirsConfigTest(unittest.TestCase):
+    def test_scan_dirs_merge_and_normalize(self):
+        cfg = autoplace._merge_config(autoplace._default_config(), {
+            "scan_dirs": [" D:\\Games ", "d:/games/", "", None, 5, r"C:\Tools\Foo.exe"],
+        })
+        self.assertEqual(cfg["scan_dirs"], ["D:\\Games", r"C:\Tools\Foo.exe"])
+        cfg = autoplace._merge_config(autoplace._default_config(), {"scan_dirs": "oops"})
+        self.assertEqual(cfg["scan_dirs"], [])
+        self.assertEqual(autoplace._normalize_scan_dirs([" ", '"D:\\A\\"']), ["D:\\A\\"])
+        self.assertEqual(autoplace._normalize_scan_dirs(["C:\\", "c:/", "D:\\x", "d:\\X\\"]),
+                         ["C:\\", "D:\\x"])
+        self.assertEqual(autoplace._normalize_scan_dirs(None), [])
+        # 默认配置里各实例不共享列表
+        a, b = autoplace._default_config(), autoplace._default_config()
+        a["scan_dirs"].append("x")
+        self.assertEqual(b["scan_dirs"], [])
+        self.assertIn("scan_dirs", autoplace.CONFIG_KEYS)
+
+
+class BatchExpectTest(unittest.TestCase):
+    """test_batch 的 expect=keep 判定（纯函数，不启动真实应用）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        p = str(ROOT / "tools")
+        if p not in sys.path:
+            sys.path.insert(0, p)
+        import test_batch
+        cls.tb = test_batch
+
+    def test_monitor_at_point(self):
+        tb = self.tb
+        self.assertEqual(tb.monitor_at_point(MONS, 100, 100), 0)
+        self.assertEqual(tb.monitor_at_point(MONS, 500, 1500), 1)
+        # 副屏从 x=401 右缩进起，左下角空隙不属于任何屏
+        self.assertEqual(tb.monitor_at_point(MONS, 390, 1500), -1)
+
+    def test_beside_index(self):
+        self.assertEqual(self.tb.beside_index(MONS, "keep"), -1)
+        self.assertEqual(self.tb.beside_index(MONS, "none"), -1)
+        self.assertEqual(self.tb.beside_index(MONS, "primary"), 0)
+        self.assertEqual(self.tb.beside_index(MONS, "secondary"), 1)
+
+    def test_keep_ok_within_tolerance(self):
+        ok, v = self.tb.keep_verdict((100, 100, 900, 700), (103, 98, 902, 703), 0, MONS)
+        self.assertTrue(ok, v)
+        self.assertEqual(v, "保持原位")
+
+    def test_keep_fail_when_moved_to_other_screen(self):
+        ok, v = self.tb.keep_verdict((100, 100, 900, 700), (500, 1500, 1300, 2100), 1, MONS)
+        self.assertFalse(ok)
+        self.assertIn("被移到副屏", v)
+
+    def test_keep_fail_when_resized(self):
+        ok, v = self.tb.keep_verdict((100, 100, 900, 700), (100, 100, 1200, 700), 0, MONS)
+        self.assertFalse(ok)
+        self.assertIn("原位被改动", v)
+
+    def test_keep_fail_invalid_initial_rect(self):
+        ok, v = self.tb.keep_verdict((0, 0, 0, 0), (100, 100, 900, 700), 0, MONS)
+        self.assertFalse(ok)
+        self.assertIn("无法判定原位", v)
 
 
 if __name__ == "__main__":

@@ -9,13 +9,15 @@ Windows 10/11 · 纯 Python 标准库 · 零第三方依赖 · MIT
 > **第一次用？先看 [使用手册](docs/使用手册.md)。**
 > README 是给开发者和查细节的人看的；手册从"我想解决什么问题"讲到怎么配、出问题怎么查、怎么卸干净，还给了三套可以直接照抄的配置。
 
+> **打包版是未签名的开源 exe**：SmartScreen 提示「Windows 已保护你的电脑」时点「更多信息 → 仍要运行」；杀软误报同理放行（原因见文末「已知限制」）。不放心可用源码直接运行，或下载 Release 里的 `AutoPlace-source-v<版本>.zip` 自行构建。
+
 ![AutoPlace 设置界面](docs/screenshot.png)
 
 ## 特性
 
 - **启动即定位**：同时监听窗口显示与标题变化，程序窗口一出现就移到目标屏，通常 0.4 秒内完成
 - **按程序名配置**：`weixin.exe → 主屏`、`msedge.exe → 副屏`
-- **同程序多窗口分流**：可加「仅标题包含 / 命令行包含 / 路径包含」条件，按 Edge profile 或启动参数把同一个 exe 的不同实例分到不同屏幕
+- **同程序多窗口分流**：可加「标题包含 / 命令行包含 / 路径包含」条件，按 Edge profile 或启动参数把同一个 exe 的不同实例分到不同屏幕；**设置页内置多规则编辑器**——任一行点「编辑」即可增删规则、改条件、用 ↑↓ 调整匹配顺序，单条/数组自动互转，不必手改 JSON
 - **指定具体屏幕**：除主屏/副屏外，支持 `monitor:2`、`device:\\.\DISPLAY2`、方位（左/右/上/下），三屏以上也能精确分配
 - **与别的窗口工具共存**：可按标题/命令行排除窗口，或关掉巡检纠偏，避免和其他置屏工具互相抢
 - **登录后才出主界面的软件**：识别「用户亲手拖动」和「软件自己改位置」，登录框变主界面时会重新铺一次
@@ -23,14 +25,19 @@ Windows 10/11 · 纯 Python 标准库 · 零第三方依赖 · MIT
 - **认得出壳进程**：WeGame 的窗口其实属于 `browser.exe`，百度网盘属于 `BaiduNetdiskUnite.exe`。按父进程链回溯，配启动器的名字也能命中
 - **「没配规则的程序」一目了然**：设置页右栏「未配置程序」列出扫描结果和最近打开却没命中规则的真实窗口进程；选好目标屏，保存后自动进入左栏（不会先把未配置项混进配置列）
 - **自动最大化**：可让目标窗口直接铺满目标屏
-- **扫描本机应用**：四个来源合并（运行中 / 开始菜单 / 卸载注册表 / 系统「所有应用」列表），结果缓存 30 秒，界面里下拉选屏幕即可
+- **扫描本机应用**：八个来源合并（运行中 / 手动添加 / 开始菜单 / 桌面快捷方式 / 卸载注册表 / Program Files 浅层 / 其他磁盘浅层 / 系统「所有应用」列表），结果缓存 30 秒，界面里下拉选屏幕即可
+- **手动补充扫描**：列表里找不到的程序，点「添加程序…」填 exe 路径或「添加文件夹…」把整个目录（含子目录里的绿色软件）加进扫描范围，路径记在 `scan_dirs` 里，设置页以标签展示、可随时移除
+- **列表去噪**：来自系统「所有应用」的系统组件与商店应用（约六成扫描项）默认收起，只列桌面软件；需要时勾选「显示系统/商店应用」，状态记在浏览器本地
 - **双栏设置页**：左栏「已配置规则」、右栏「未配置程序」，右栏选屏保存即生效；界面跟随系统深浅色（浅色为 Win11 风格）；重复点击只出现一个设置窗口
-- **屏幕命名**：按 Windows 显示器设备名（`\\.\DISPLAY1/2…`）绑定别名，规则与分辨率、排列顺序解耦；顶部显示的是真实物理分辨率（如 1680×1050），设置窗口最大化铺满目标屏工作区
+- **设置页看排障**：页面底部「最近事件」直接显示最近 15 条 `events.log`（启动 / 接管 / 移动失败 / 错误），最新在最上面，随状态轮询自动刷新，不用再去翻日志文件
+- **屏幕命名**：按 Windows 显示器设备名（`\\.\DISPLAY1/2…`）绑定别名，规则与分辨率、排列顺序解耦；顶部显示的是真实物理分辨率（如 1920×1080），设置窗口最大化铺满目标屏工作区
 - **开机补扫**：启动后先处理所有已存在的窗口，比本工具启动更早的自启程序也能归位
-- **定时巡检**：每 60 秒复查一遍，已经被你拖走的窗口不会被拽回来；手动位置记忆落盘，重启后仍生效。可关掉巡检纠偏，只管新出现的窗口
+- **定时巡检**：每 60 秒复查一遍，已经被你拖走的窗口不会被拽回来；手动位置记忆永久落盘（不再 30 天过期），重启后仍生效，只按条数上限淘汰，托盘「清除手动位置记忆」可清空。可关掉巡检纠偏，只管新出现的窗口
 - **自动纠偏**：部分软件会抢回自己的记忆位置，真正移动窗口后在 120ms / 900ms 各校正一次（已就位的窗口不重复复查）
 - **边界健壮**：规则键/条件字段大小写自动归一；配置校验类型、事务式保存（写盘失败不改内存），自动保留 `config.json.bak`；目标显示器不存在时写日志而不是静默失效；最小化窗口不触碰
 - **权限引导**：首次以普通权限启动时用托盘气泡提示一次；引擎检测到管理员进程的窗口挪不动时，设置页顶部出现提示条，可一键「以管理员身份重启」
+- **首次启动引导**：还没配置任何规则时启动，托盘气泡提示并自动打开设置页，页顶给出「三步开始用」（右栏选程序 → 选屏/全屏 → 保存并应用）；已配置过规则的老用户不打扰
+- **开机自启一键装**：`AutoPlace.exe --install-autostart`（未提权时自动弹 UAC 提权重启自身，直接注册「登录时以最高权限运行」的计划任务）；`AutoPlace.exe --uninstall-autostart` 一键取消；源码版 `python autoplace.py --install-autostart` 同理
 - **配置导入导出**：设置页右上角导出当前配置为 JSON；导入时整份校验、覆盖生效，旧配置自动留成 `config.json.bak`
 - **免 Python 打包版**：Releases 提供 `AutoPlace-v<版本>-win64.zip`（PyInstaller onedir），解压双击 `AutoPlace.exe` 即用
 - **常驻托盘**：不占任务栏，右键图标开关、改设置、看日志、退出
@@ -45,6 +52,8 @@ Windows 10/11 · 纯 Python 标准库 · 零第三方依赖 · MIT
 
 - 仅支持 Windows 10/11 x64，无需安装 Python。
 - 首次运行 SmartScreen 可能提示「Windows 已保护你的电脑」→ 点「更多信息」→「仍要运行」；杀软误报同理放行（原因见下方说明）。
+- **开机自启一键装**：在解压目录的终端执行 `AutoPlace.exe --install-autostart`（会弹一次 UAC，自动注册「登录时以最高权限运行」的计划任务）；取消用 `AutoPlace.exe --uninstall-autostart`。
+- **首次启动引导**：还没配置任何规则时，启动会自动打开设置页并在顶部给出「三步开始用」提示；已经有规则的老配置不打扰。
 - 打包版与源码版功能一致，配置同样在 `%LOCALAPPDATA%\AutoPlace`，两者可以混用。
 
 **方式二：从源码运行（需要 Python 3.9+）**
@@ -134,16 +143,18 @@ py -3 tools/test_batch.py --only 记事本 Edge    # 名字或路径里含关键
 |---|---|---|
 | `name` | 否 | 显示名，省略则取 exe 文件名 |
 | `launch` | 是 | 普通程序写绝对路径；UWP / 商店应用写 `shell:<AUMID>` |
-| `expect` | 否 | `primary` / `secondary`，默认副屏 |
-| `source` | 否 | 期望由 `rule`（命中规则）还是 `default`（走兜底）达成，默认 `default` |
+| `expect` | 否 | `primary` 主屏 / `secondary` 副屏 / `keep` 保持原位（不移动、不改尺寸），默认 `secondary` |
+| `source` | 否 | 期望由 `rule`（命中规则）、`default`（走兜底）还是 `none`（不干预）达成，默认 `default` |
 | `wait` | 否 | 等窗口出现的最长秒数，默认 60 |
 | `note` | 否 | 备注，只显示在结果里 |
+
+`expect: keep` 对应当前默认的 `default_target: none`（未配置应用保持原位）：对比窗口刚出现时与稳定后的矩形，同屏且中心偏移 / 尺寸差都不超过 8px 才算通过；启动即最小化的窗口直接判无法判定。
 
 判定不只看位置：位置对、但 `events.log` 点名这个 exe 移动失败（提权进程挪不动）时打 `WARN`，避免把「程序自己记住了上次位置」误判成通过。
 
 ## 纯逻辑测试（无需启动应用）
 
-`tools/test_logic.py` 只测纯函数：目标屏解析、屏幕默认命名、规则归一化与匹配、配置字段校验、`recheck_ms` 校验。不启动任何程序、不读写你的配置，秒级跑完，已接入 GitHub Actions（`.github/workflows/tests.yml`）。
+`tools/test_logic.py` 只测纯逻辑（48 个用例）：目标屏解析、屏幕默认命名、规则归一化与匹配、配置字段校验、`recheck_ms` 校验、孤儿保活、扫描来源与 `pick_best_main_exe`、手动扫描目录 `from_custom_dirs`、`scan_dirs` 合并去重、手动位置记忆永不过期与 200 条上限、事件日志尾行读取、`test_batch` 的 `keep` 判定。不启动任何程序、不读写你的配置，秒级跑完，已接入 GitHub Actions（`.github/workflows/tests.yml`）。
 
 ```bash
 python tools/test_logic.py
@@ -170,7 +181,7 @@ python tools/build_exe.py --zip     # 产物：dist/AutoPlace/AutoPlace.exe 与 
   "rules": {
     "weixin.exe": { "target": "primary", "maximize": false },
     "msedge.exe": [
-      { "cmdline": "--user-data-dir=.*wb-panel", "target": "secondary", "maximize": false },
+      { "cmdline": "--user-data-dir=.*other-tool", "target": "secondary", "maximize": false },
       { "title": "工作", "target": "primary", "maximize": true },
       { "target": "secondary" }
     ],
@@ -180,6 +191,7 @@ python tools/build_exe.py --zip     # 产物：dist/AutoPlace/AutoPlace.exe 与 
   "ignore_titles": [],
   "ignore_cmdlines": [],
   "hidden_exe": [],
+  "scan_dirs": ["D:\\Games\\MyPortableApp", "D:\\Games\\App\\app.exe"],
   "monitor_names": { "\\\\.\\DISPLAY1": "主屏", "\\\\.\\DISPLAY2": "下屏" },
   "sweep_pullback": true,
   "small_window_ratio": 0.25,
@@ -198,11 +210,12 @@ python tools/build_exe.py --zip     # 产物：dist/AutoPlace/AutoPlace.exe 与 
 | `rules[].cmdline` | 可选，进程命令行包含这段文字才命中（用于区分同一 exe 的不同 profile / 启动参数） |
 | `rules[].path` | 可选，exe 完整路径包含这段文字才命中 |
 | `rules[].small_window` | 可选，`true`/`false` 显式覆盖小窗自动判定 |
-| `rules` 写成数组 | 同一 exe 多条规则，**按顺序**取第一条条件命中的；不写条件的当通配，一般放最后兜底 |
+| `rules` 写成数组 | 同一 exe 多条规则，**按顺序**取第一条条件命中的；不写条件的当通配，一般放最后兜底。设置页「编辑」可直接增删、改条件、调顺序 |
 | `uwp:<AUMID>` | UWP / 商店应用的规则键。**不用手抄**：设置页里这些应用会以 `UWP ·` 标记直接列出，下拉选屏幕即可 |
 | `ignore_exe` | 永不处理这些进程的窗口 |
 | `ignore_titles` / `ignore_cmdlines` | 标题或命令行命中即完全不接管（适合避开别的窗口工具管理的窗口） |
 | `hidden_exe` | 设置页里隐藏的扫描项（仅影响列表显示，不在 `apps` 外过滤；可在高级里恢复） |
+| `scan_dirs` | 设置页「添加程序… / 添加文件夹…」写入的自定义扫描来源：exe 文件直接收下；文件夹根目录有 exe 时只认该程序，否则按应用集合目录逐个第一层子目录挑主程序（目录名对不上时取体积最大的 exe）。去重忽略大小写，失效路径自动忽略 |
 | `monitor_names` | 显示器设备名 → 自定义别名（设置页「命名屏幕」写入） |
 | `sweep_pullback` | 巡检是否把被外部工具移走的窗口拉回；`false` = 只管新窗口 |
 | `small_window_ratio` / `small_window_size` | 小窗判定阈值：面积占比低于 `small_window_ratio`，或宽、高均低于 `small_window_size` 时按小窗处理（只挪位置不撑满）；规则可用 `small_window` 显式覆盖 |
@@ -287,7 +300,7 @@ SetWindowPos 到目标屏工作区 + 按需最大化
 - **管理员权限的程序移不动**：Windows 的 UIPI 机制禁止低完整性级别进程操作高完整性级别进程的窗口，普通权限下 `SetWindowPos` 会被拒绝（错误 5）。首次失败时 `events.log` 会写明是哪个程序、什么原因，随后按 exe 静默 30 分钟，不反复重试也不刷日志。托盘右键「以管理员身份重启」可提权并自动注册计划任务（登录时以最高权限运行，之后不再弹 UAC，取决于系统 UAC 档位）；也可手动在管理员终端（`Win+X` →「终端(管理员)」）整段粘贴命令（不新建 .ps1/.bat 脚本）：结束旧实例 → 注册 `RunLevel Highest` 的登录计划任务 → 删旧 `Run` 键 → 立即启动，完整命令见 [使用手册 · 开机自启](docs/使用手册.md#开机自启)。不这么做的代价就是这类窗口留在原屏
 - **启动器和壳进程**：有些程序的窗口不属于你双击的那个 exe。WeGame 的窗口在 `browser.exe`、百度网盘在 `BaiduNetdiskUnite.exe`、WPS 在 `wps.exe`。工具会沿父进程链找配了规则的祖先（WeGame / 百度网盘能覆盖到），但**启动器退出了、主进程独立启动的（WPS、雷神加速器）追不到父链** —— 这时用设置页的「最近打开、但没配规则的程序」，点一下「→ 副屏」就把真实的 exe 加进规则
 - **少数 UWP / 商店应用移动后内部布局错乱**：这类窗口由系统代管，位置改了但内部元素可能没跟着重排，最大化一次再还原通常能恢复
-- **绿色免安装软件扫不到**：没有开始菜单快捷方式、当前也没运行的程序，列表里不会出现（但把它的 exe 名手写进 `rules` 一样能用）
+- **绿色免安装软件扫不到**：没快捷方式、不在桌面、不在 Program Files / 其他磁盘里且主程序名与所在目录名对不上、当前也没运行的 exe，列表里不会出现 —— 在设置页点「添加程序…」直接指定它的 exe，或「添加文件夹…」把所在目录加入扫描（写入 `scan_dirs`），也可以手写 exe 名进 `rules`
 - **部分软件会抢回位置**：已经加了两次校正，仍有极个别程序抢赢
 
 ## 常见问题
@@ -346,15 +359,17 @@ AutoPlace pins each program's windows to a chosen monitor on multi-monitor Windo
 ### Features
 
 - **Place on show**: hooks `EVENT_OBJECT_SHOW` and `EVENT_OBJECT_NAMECHANGE`, placing windows as soon as they appear (typically within 0.4 s).
-- **Per-program rules**: `weixin.exe → primary`, `msedge.exe → secondary`; optional `title` / `cmdline` / `path` conditions split instances of the same exe (e.g. by Edge profile); `uwp:<AUMID>` covers Store apps; rules can be a list of condition-ordered rules.
-- **Named monitors**: top-of-page shows **physical resolutions** (e.g. `1680×1050`); name monitors by Windows device (`\\.\DISPLAY1`, `\\.\DISPLAY2`, …); targets support `primary` / `secondary` / `none` / `left` / `right` / `top` / `bottom` / `monitor:N` / `device:\\.\DISPLAYn`.
-- **Two-column settings UI**: left = configured rules, right = unconfigured programs (scanned from running windows, Start Menu shortcuts, Uninstall registry, and `shell:AppsFolder`). Pick a target on the right and save — it moves to the left and applies instantly. Follows system light/dark theme; only one settings window ever opens.
+- **Per-program rules**: `weixin.exe → primary`, `msedge.exe → secondary`; optional `title` / `cmdline` / `path` conditions split instances of the same exe (e.g. by Edge profile); `uwp:<AUMID>` covers Store apps; rules can be a list of condition-ordered rules. A built-in **multi-rule editor** (click 编辑 on any configured row) lets you add/remove rules, edit conditions and reorder them with ↑↓ — single rule ↔ list is converted automatically.
+- **Named monitors**: top-of-page shows **physical resolutions** (e.g. `1920×1080`); name monitors by Windows device (`\\.\DISPLAY1`, `\\.\DISPLAY2`, …); targets support `primary` / `secondary` / `none` / `left` / `right` / `top` / `bottom` / `monitor:N` / `device:\\.\DISPLAYn`.
+- **Two-column settings UI**: left = configured rules, right = unconfigured programs (scanned from running windows, manually added paths, Start Menu and Desktop shortcuts, Uninstall registry, shallow scans of Program Files and other fixed drives, and `shell:AppsFolder`). Pick a target and 全屏 on the right and save — it moves to the left and applies instantly. Store/system apps from “All apps” are **hidden by default** (~60 % of scan entries); tick **显示系统/商店应用** to show them. A **manually add** row (添加程序… / 添加文件夹…, stored in `scan_dirs`, shown as removable chips) covers portable apps the scan cannot find. The bottom **最近事件** card shows the last 15 `events.log` lines (newest first, auto-refreshed). Follows system light/dark theme; only one settings window ever opens.
 - **Coexistence with other window tools**: `ignore_titles`, `ignore_cmdlines`, and `sweep_pullback: false` (watchdog only handles new windows).
-- **User intent wins**: windows dragged/resized by hand are remembered in `user_moved.json` (`exe|title`, 30 days, up to 200 entries) and never pulled back, even after restart. Clear from the tray menu.
+- **User intent wins**: windows dragged/resized by hand are remembered in `user_moved.json` (`exe|title`, up to 200 entries, **no expiry** — kept across restarts until cleared from the tray menu).
 - **Login → main window**: if the same window grows by >25% on its own, it is laid out again; small dialogs (<25 % of work area, or both width and height below `small_window_size`) are moved without being maximized.
 - **Robustness**: rule keys/condition names are lower-cased on load/save; config is type-validated; saving is transactional (disk write succeeds before runtime config is swapped); previous config is kept as `config.json.bak` and auto-recovered if `config.json` is corrupted. Missing target monitors are logged (`目标屏幕不存在：…`) instead of silently ignored; minimized windows are never touched.
 - **Dual-process keepalive**: a standby process takes over in place within ~15 s if the active one dies; tray **Quit** writes `disabled.flag` so standby does not resurrect it.
 - **Elevation guidance**: one-time tray notice on first non-elevated start; when an elevated window cannot be moved, the settings page shows a banner with a one-click **Restart as administrator**.
+- **First-run guide**: on first launch with no rules configured, a tray notice appears and the settings page opens automatically with a 3-step banner (pick a program on the right → pick screen / 全屏 → Save & apply). Existing configurations with rules are left alone.
+- **One-command autostart**: `AutoPlace.exe --install-autostart` (self-elevates via UAC when needed, then registers a highest-privilege logon scheduled task); remove with `AutoPlace.exe --uninstall-autostart`. Same for the source build: `python autoplace.py --install-autostart`.
 - **Config import / export**: export the active config as JSON from the settings header; importing validates the whole file, replaces the config, and keeps the previous one as `config.json.bak`.
 - **Prebuilt exe**: `AutoPlace-v<version>-win64.zip` on Releases (PyInstaller onedir), no Python required.
 - **Tray menu**: Settings…, Reload config, Clear manual-position memory, View log, Enable auto-placement, Start at login, Restart as administrator (when not elevated), Quit.
@@ -370,7 +385,7 @@ AutoPlace pins each program's windows to a chosen monitor on multi-monitor Windo
 
 ### Quick start
 
-**Option A — prebuilt exe (no Python needed):** download `AutoPlace-v<version>-win64.zip` from [Releases](https://github.com/chengdabiao147/autoplace/releases/latest), extract it anywhere and run `AutoPlace.exe` (keep the `_internal` folder next to it). Windows 10/11 x64 only; allow it through SmartScreen / antivirus if prompted.
+**Option A — prebuilt exe (no Python needed):** download `AutoPlace-v<version>-win64.zip` from [Releases](https://github.com/chengdabiao147/autoplace/releases/latest), extract it anywhere and run `AutoPlace.exe` (keep the `_internal` folder next to it). Windows 10/11 x64 only. The exe is **unsigned**: if SmartScreen says “Windows protected your PC”, click **More info → Run anyway**; antivirus false positives likewise (source is fully readable — or use `AutoPlace-source-v<version>.zip` from Releases to build yourself). To enable at login, run `AutoPlace.exe --install-autostart` (one UAC prompt; registers a highest-privilege logon scheduled task); remove with `AutoPlace.exe --uninstall-autostart`. On first launch with no rules, the settings page opens once with a 3-step guide banner.
 
 **Option B — from source (Python 3.9+):**
 
@@ -392,7 +407,7 @@ Or double-click `start.bat`. On first run nothing is moved: `default_target` sta
   "rules": {
     "weixin.exe": { "target": "primary", "maximize": false },
     "msedge.exe": [
-      { "cmdline": "--user-data-dir=...wb-panel", "target": "secondary", "maximize": false },
+      { "cmdline": "--user-data-dir=...other-tool", "target": "secondary", "maximize": false },
       { "target": "primary" }
     ],
     "uwp:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App": { "target": "secondary" }
@@ -401,6 +416,7 @@ Or double-click `start.bat`. On first run nothing is moved: `default_target` sta
   "ignore_titles": [],
   "ignore_cmdlines": [],
   "hidden_exe": [],
+  "scan_dirs": ["D:\\Games\\MyPortableApp", "D:\\Games\\App\\app.exe"],
   "monitor_names": { "\\\\.\\DISPLAY1": "Primary", "\\\\.\\DISPLAY2": "Side" },
   "sweep_pullback": true,
   "small_window_ratio": 0.25,
@@ -412,6 +428,7 @@ Or double-click `start.bat`. On first run nothing is moved: `default_target` sta
 
 - `recheck_ms`: two check timestamps (ms, ascending) applied only after a window was actually moved.
 - `small_window_ratio` / `small_window_size`: small-window thresholds; rules may override with `small_window: true/false`.
+- `scan_dirs`: custom scan paths added from the settings page (exe files and/or folders); listed as removable chips there.
 - After hand-editing, use tray **Reload config** (重新载入配置); no restart needed. Save & apply works too.
 
 ### Keepalive & data files
@@ -433,14 +450,14 @@ The active lock is a named mutex; standby attempts to acquire it and take over w
 - **Elevated programs** (games launchers, accelerators, anything run as administrator) cannot be moved from a normal-privilege process (UIPI / error 5). Launch AutoPlace as administrator, or use **Restart as administrator** in the tray. To make elevation persistent manually without writing any script file, paste the one-shot commands from [manual · 开机自启](docs/使用手册.md#开机自启) into an elevated terminal (`Win+X` → Terminal (Admin)): it stops the normal-privilege instance, registers a logon scheduled task with `RunLevel Highest`, removes the `Run` entry, and starts it right away. Failures are logged once per exe, then silenced for 30 minutes.
 - **Launcher/wrapper processes**: some apps' windows belong to a child exe (`WeGame → browser.exe`, `BaiduNetdisk → BaiduNetdiskUnite.exe`, `WPS → wps.exe`). Parent-chain lookup covers launchers that keep running; for detached launchers, use the right-hand "unconfigured" list to add the real exe.
 - **UWP apps** may need a maximize/restore cycle after being moved to re-layout internal content.
-- **Portable apps** with no shortcut and not running are not scanned; add their exe name to `rules` manually.
+- **Portable apps** with no shortcut and not running are not scanned; add their exe or folder via **添加程序… / 添加文件夹…** in the settings page (stored in `scan_dirs`), or put the exe name into `rules` manually.
 - **Some apps fight back** and restore their remembered position; AutoPlace re-checks twice, but a few can still win.
 - **Monitor device renumbering** (e.g. changing ports) invalidates `device:\\.\DISPLAYn` targets; `events.log` reports `目标屏幕不存在`.
 
 ### Uninstall
 
 1. Tray → **Quit** (退出) — kills both processes and prevents standby respawn.
-2. Tray → uncheck **Start at login** (开机自启), or run `pythonw autoplace.py --uninstall`.
+2. Tray → uncheck **Start at login** (开机自启), or run `pythonw autoplace.py --uninstall-autostart` (`AutoPlace.exe --uninstall-autostart` for the prebuilt exe).
 3. Delete the program directory.
 4. Delete `%LOCALAPPDATA%\AutoPlace` (config, logs, browser profile, ~60–90 MB):
 

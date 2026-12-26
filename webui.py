@@ -16,7 +16,7 @@ UI_FILE = os.path.join(BASE, "ui.html")
 
 
 class _Handler(BaseHTTPRequestHandler):
-    server_version = "AutoPlace/1.2"
+    server_version = "AutoPlace/1.3"
 
     # 由外部注入的回调
     get_state = None
@@ -25,6 +25,7 @@ class _Handler(BaseHTTPRequestHandler):
     restart_admin = None
     export_config = None
     import_config = None
+    update_scan_dirs = None
     token = ""
 
     def log_message(self, fmt, *args):
@@ -132,6 +133,15 @@ class _Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
             return
+        if path == "/api/scan_dirs":
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                if self.update_scan_dirs is None:
+                    raise RuntimeError("当前版本不支持自定义扫描目录")
+                self._json(self.update_scan_dirs(data))
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+            return
         self._send(404, "not found", "text/plain")
 
 
@@ -144,13 +154,15 @@ class SettingsServer:
     """
 
     def __init__(self, get_state, apply_config, rescan,
-                 restart_admin=None, export_config=None, import_config=None):
+                 restart_admin=None, export_config=None, import_config=None,
+                 update_scan_dirs=None):
         self._get_state = get_state
         self._apply = apply_config
         self._rescan = rescan
         self._restart_admin = restart_admin
         self._export_config = export_config
         self._import_config = import_config
+        self._update_scan_dirs = update_scan_dirs
         self.httpd = None
         self.port = 0
         self.token = ""
@@ -173,6 +185,9 @@ class SettingsServer:
                 lambda: self._export_config() if self._export_config else {}),
             "import_config": staticmethod(
                 lambda d: self._import_config(d) if self._import_config else {"ok": False}),
+            "update_scan_dirs": staticmethod(
+                lambda d: self._update_scan_dirs(d) if self._update_scan_dirs
+                else {"ok": False, "error": "当前版本不支持自定义扫描目录"}),
         })
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.httpd.daemon_threads = True

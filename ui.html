@@ -150,7 +150,7 @@
   .count {
     font: 600 11px/1 "Segoe UI", sans-serif;
     background: var(--accent-soft); color: var(--accent);
-    padding: 3px 8px; border-radius: 999px;
+    padding: 3px 8px; border-radius: 999px; white-space: nowrap;
   }
   .tbl-scroll { max-height: 54vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
   table { width: 100%; border-collapse: collapse; }
@@ -175,7 +175,8 @@
   td.ti { width: 140px; }
   td.ti input { width: 100%; padding: 4px 7px; font-size: 11.5px; background: var(--card-2); }
   td.max { width: 72px; }
-  td.act { width: 62px; text-align: right; white-space: nowrap; }
+  td.act { width: 104px; text-align: right; white-space: nowrap; }
+  td.act button + button { margin-left: 4px; }
   select.t, select.m { padding: 4px 6px; font-size: 11.5px; width: 100%; }
   .empty { color: var(--muted); padding: 26px 16px; text-align: center; font-size: 12.5px; }
   .search { flex: 1 1 240px; min-width: 160px; }
@@ -228,6 +229,60 @@
     .banner.warn { background: #3a2a10; border-color: #8a6420; color: #ffd58a; }
   }
   .banner .spacer { flex: 1; }
+
+  /* 手动添加的扫描路径 */
+  .chips { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    display: inline-flex; align-items: center; max-width: 340px;
+    font: 11px Consolas, "Cascadia Mono", monospace;
+    background: var(--card-2); border: 1px solid var(--line);
+    border-radius: 999px; padding: 1px 3px 1px 9px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  button.chip-x {
+    border: none; background: transparent; padding: 0 5px;
+    font-size: 13px; line-height: 1; color: var(--muted); margin-left: 2px;
+  }
+  button.chip-x:hover { background: transparent; color: #e5484d; }
+
+  /* 多规则编辑弹层 */
+  .modal {
+    position: fixed; inset: 0; z-index: 30; padding: 22px;
+    background: rgba(0, 0, 0, .45);
+    display: grid; place-items: center;
+  }
+  .modal[hidden] { display: none; }
+  .modal-card {
+    width: min(780px, 100%); max-height: 86vh;
+    display: flex; flex-direction: column;
+    background: var(--card); border: 1px solid var(--line);
+    border-radius: 12px; box-shadow: var(--shadow);
+  }
+  .modal-head, .modal-foot {
+    padding: 12px 18px; display: flex; align-items: center; gap: 10px;
+  }
+  .modal-head { border-bottom: 1px solid var(--line); }
+  .modal-foot { border-top: 1px solid var(--line); }
+  .modal-body {
+    padding: 14px 18px; overflow: auto; display: grid; gap: 10px;
+  }
+  .rule-block {
+    border: 1px solid var(--line); border-radius: 8px;
+    background: var(--card-2); padding: 9px 12px;
+    display: grid; gap: 7px;
+  }
+  .rule-block .row { margin: 0; }
+  .rule-block input[type=text] { flex: 1; min-width: 150px; font-size: 12px; }
+  .rule-no { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+  .rule-block button[disabled] { opacity: .4; cursor: default; }
+
+  /* 最近事件 */
+  .events {
+    max-height: 190px; overflow: auto;
+    font: 11.5px/1.6 Consolas, "Cascadia Mono", monospace;
+    color: var(--muted); white-space: pre-wrap; word-break: break-all;
+  }
+  .events .empty { padding: 12px 4px; }
 </style>
 </head>
 <body>
@@ -250,6 +305,7 @@
   </header>
 
   <div id="adminBar" class="banner" hidden></div>
+  <div id="guideBar" class="banner" hidden></div>
 
   <section class="card">
     <div class="card-head">
@@ -268,7 +324,7 @@
       <label class="switch" style="margin-left:6px">
         <input type="checkbox" id="defaultMax">
         <span class="track"></span>
-        <span>默认最大化</span>
+        <span>默认全屏</span>
       </label>
       <label class="switch" style="margin-left:6px">
         <input type="checkbox" id="sweepPullback">
@@ -286,11 +342,11 @@
       <div class="adv-body">
         <div class="row">
           <label class="fl" style="width:110px">忽略标题包含</label>
-          <input type="text" id="ignoreTitles" placeholder="逗号分隔，如 WorkBuddy Cloud · 运行看板">
+          <input type="text" id="ignoreTitles" placeholder="逗号分隔，如 我的工作台 · 运行看板">
         </div>
         <div class="row">
           <label class="fl" style="width:110px">忽略命令行包含</label>
-          <input type="text" id="ignoreCmdlines" placeholder="逗号分隔，如 --user-data-dir=...wb-panel">
+          <input type="text" id="ignoreCmdlines" placeholder="逗号分隔，如 --user-data-dir=...other-tool">
         </div>
         <div class="row">
           <label class="fl" style="width:110px">小窗面积阈值</label>
@@ -311,6 +367,17 @@
   <div class="row" style="margin-bottom:12px">
     <input type="search" class="search" id="q" placeholder="搜索左右两栏的程序名或 exe…">
     <button id="rescan">重新扫描</button>
+    <label class="switch" title="从 Windows「所有应用」列表扫到的系统组件与商店应用默认收起">
+      <input type="checkbox" id="showSystem">
+      <span class="track"></span>
+      <span>显示系统/商店应用</span>
+    </label>
+  </div>
+  <div class="row" style="margin-bottom:12px">
+    <span class="card-desc">扫描列表里找不到的程序：</span>
+    <button class="mini" id="addProgram" title="填入 exe 的完整路径，加入右侧未配置列表">添加程序…</button>
+    <button class="mini" id="addScanDir" title="把一个文件夹加入扫描范围（绿色软件目录等）">添加文件夹…</button>
+    <span class="chips" id="scanDirChips"></span>
   </div>
 
   <div class="grid">
@@ -319,14 +386,14 @@
         <span class="card-title">已配置规则</span>
         <span class="count" id="cfgCount">0</span>
         <div class="spacer"></div>
-        <span class="card-desc">打开设置页默认进这里</span>
+        <span class="card-desc">打开设置页先看这里</span>
       </div>
       <div class="tbl-scroll">
         <table>
           <thead>
             <tr>
               <th>程序</th><th class="sel">打开在</th><th class="ti">仅标题包含</th>
-              <th class="max">最大化</th><th class="act">操作</th>
+              <th class="max">全屏</th><th class="act">操作</th>
             </tr>
           </thead>
           <tbody id="cfgRows"></tbody>
@@ -339,15 +406,43 @@
         <span class="card-title">未配置程序</span>
         <span class="count" id="uncfgCount">0</span>
         <div class="spacer"></div>
-        <span class="card-desc">选好目标屏 → 点「保存并应用」自动进左栏</span>
+        <span class="card-desc">选好目标屏 / 是否全屏 → 点「保存并应用」自动进左栏</span>
       </div>
       <div class="tbl-scroll" id="uncfgBox"></div>
     </section>
   </div>
+
+  <section class="card" style="margin-top:14px">
+    <div class="card-head">
+      <span class="card-title">最近事件</span>
+      <span class="card-desc">启动、复活、移动失败与错误记录，最新在最上面</span>
+      <div class="spacer"></div>
+      <button class="mini" id="refreshEvents">刷新</button>
+    </div>
+    <div id="eventsBox" class="events"></div>
+  </section>
+</div>
+
+<div class="modal" id="ruleModal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-label="多规则编辑">
+    <div class="modal-head">
+      <span class="card-title">编辑规则</span>
+      <span class="card-desc" id="ruleModalName"></span>
+      <div class="spacer"></div>
+      <button class="mini ghost" id="ruleModalClose">关闭</button>
+    </div>
+    <div class="modal-body" id="ruleModalBody"></div>
+    <div class="modal-foot">
+      <span class="card-desc" style="margin-right:auto">同一条规则里的条件需同时满足；从上到下先命中先用，都不命中走全局默认</span>
+      <button class="mini" id="ruleAdd">添加一条</button>
+      <button class="mini ghost" id="ruleCancel">取消</button>
+      <button class="primary" id="ruleApply" style="min-width:84px;padding:5px 14px">应用</button>
+    </div>
+  </div>
 </div>
 
 <div class="foot">
-  <span class="hint" id="hint">右栏选好目标屏后点保存即可；未保存前的改动不会落盘</span>
+  <span class="hint" id="hint">右栏选好目标屏和是否全屏后点保存即可；未保存前的改动不会落盘</span>
   <button id="reload">放弃改动</button>
   <button class="primary" id="save">保存并应用</button>
 </div>
@@ -356,7 +451,7 @@
 <script>
 const TOKEN = new URLSearchParams(location.search).get("token") || "";
 let STATE = { monitors: [], apps: [], config: {}, orphans: [] };
-let DRAFT = { rules: {}, hidden: new Set(), pending: {}, monitor_names: {} };
+let DRAFT = { rules: {}, hidden: new Set(), pending: {}, pendingMax: {}, monitor_names: {}, scan_dirs: [] };
 
 function api(path, opts = {}) {
   opts.headers = Object.assign({ "X-AutoPlace-Token": TOKEN }, opts.headers || {});
@@ -377,35 +472,61 @@ function monName(m) {
 }
 function monValue(m) { return "device:" + m.device; }
 function defaultTarget() { return STATE.config.default_target || "none"; }
-function targetLabel(t) {
-  const m = (STATE.monitors || []).find(x => monValue(x) === t);
+// 配置里的 target 会被后端归一化成小写（device:\\.\display2），显示器设备名是
+// 大写的 \\.\DISPLAY2，比较时统一忽略大小写，否则下拉框认不出目标屏、露出原始设备名
+function sameTarget(a, b) {
+  return String(a == null ? "" : a).toLowerCase() === String(b == null ? "" : b).toLowerCase();
+}
+// 把 target 解析到具体显示器：device: 直接比，primary/secondary/monitor:N 按当前屏幕解析。
+// 这样旧配置里的 secondary 会显示成「下屏」本身，不会再在下拉里多出一个重复的「副屏」。
+function resolveMonitorTarget(t) {
+  const mons = STATE.monitors || [];
+  const key = String(t == null ? "" : t).trim().toLowerCase();
+  if (!key) return null;
+  if (key === "primary") return mons.find(x => x.primary) || null;
+  if (key === "secondary") return mons.find(x => !x.primary) || null;
+  const mm = /^monitor:(\d+)$/.exec(key);
+  if (mm) return mons.find(x => String(x.index) === mm[1]) || null;
+  return mons.find(x => sameTarget(monValue(x), t)) || null;
+}
+function targetLabel(t, depth) {
+  const m = resolveMonitorTarget(t);
   if (m) return monName(m);
-  if (t === "default") return "默认（跟随" + targetLabel(defaultTarget()) + "）";
+  if (t === "default") {
+    const d = defaultTarget();
+    // 防止 default_target 意外为 "default" 时自引用无限递归
+    if (d === "default" || (depth || 0) > 2) return "默认";
+    return "默认（跟随" + targetLabel(d, (depth || 0) + 1) + "）";
+  }
   if (t === "none") return "不干预";
-  if (t === "primary") {
-    const p = (STATE.monitors || []).find(x => x.primary);
-    return p ? monName(p) : "主屏";
-  }
-  if (t === "secondary") {
-    const s = (STATE.monitors || []).find(x => !x.primary);
-    return s ? monName(s) : "副屏";
-  }
+  if (t === "primary") return "主屏";
+  if (t === "secondary") return "副屏";
   return { left: "主屏左侧", right: "主屏右侧", top: "主屏上方", bottom: "主屏下方" }[t] || t || "默认";
 }
-function targetOptions(current, placeholder) {
+// 配置里的 target 实际会选中哪个下拉值（旧写法 secondary/monitor:N 解析成具体屏幕）
+function resolvedTargetValue(t) {
+  const m = resolveMonitorTarget(t);
+  return m ? monValue(m) : t;
+}
+// includeDefault=false 用于「全局默认目标屏」和「未配置程序」：它们本身就是默认，
+// 再给一个「默认（跟随默认）」选项既自引用又和「不干预」重复，选中还会保存失败。
+function targetOptions(current, placeholder, includeDefault = true) {
   const opts = [];
   if (placeholder) opts.push(["", placeholder]);
-  opts.push(["default", "默认（跟随" + targetLabel(defaultTarget()) + "）"]);
+  if (includeDefault) opts.push(["default", "默认（跟随" + targetLabel(defaultTarget()) + "）"]);
   (STATE.monitors || []).forEach(m => {
     opts.push([monValue(m), `${monName(m)} · ${m.width}×${m.height}`]);
   });
   opts.push(["none", "不干预"]);
-  // 兼容旧配置里写的 primary / secondary / monitor:N / 方位
-  if (current && !opts.some(o => o[0] === current) && !placeholder) {
+  // 旧配置里的 primary / secondary / monitor:N 归到对应屏幕选项；方位等解析不了的才原样保留
+  const curMon = resolveMonitorTarget(current);
+  const curVal = curMon ? monValue(curMon) : current;
+  if (current && current !== "default" && !curMon &&
+      !opts.some(o => sameTarget(o[0], current)) && !placeholder) {
     opts.push([current, targetLabel(current)]);
   }
   return opts.map(([v, label]) =>
-    `<option value="${esc(v)}"${v === current ? " selected" : ""}>${esc(label)}</option>`
+    `<option value="${esc(v)}"${sameTarget(v, curVal) ? " selected" : ""}>${esc(label)}</option>`
   ).join("");
 }
 function renderMonitors() {
@@ -417,7 +538,7 @@ function renderMonitors() {
   const dt = document.getElementById("defaultTarget");
   // 保留用户当下已选但未保存的值，避免命名屏幕等重渲染把它冲回旧值
   const keep = dt.options.length ? dt.value : defaultTarget();
-  dt.innerHTML = targetOptions(keep);
+  dt.innerHTML = targetOptions(keep, null, false);
   const ver = document.getElementById("ver");
   if (STATE.version) ver.textContent = "v" + STATE.version;
 }
@@ -451,6 +572,22 @@ function renderAdminBar() {
     bar.hidden = true;
   }
 }
+// ---------- 新手三步引导 ----------
+function renderGuideBar() {
+  const bar = document.getElementById("guideBar");
+  if (!bar) return;
+  const dismissed = localStorage.getItem("ap_guide_dismissed") === "1";
+  const hasRules = Object.keys(DRAFT.rules || {}).length > 0;
+  if (dismissed || hasRules) { bar.hidden = true; return; }
+  bar.className = "banner info";
+  bar.innerHTML = `<span><b>三步开始用：</b>① 在右栏「未配置程序」找到要固定的程序（找不到就点「添加程序…」填 exe 路径）→ ② 给它选「打开在」哪块屏，需要的话把「全屏」也选上 → ③ 点底部「保存并应用」。</span>` +
+    `<div class="spacer"></div><button class="mini ghost" id="btnDismissGuide">知道了</button>`;
+  bar.hidden = false;
+  bar.querySelector("#btnDismissGuide").addEventListener("click", () => {
+    localStorage.setItem("ap_guide_dismissed", "1");
+    bar.hidden = true;
+  });
+}
 async function restartAsAdmin() {
   const btn = document.getElementById("btnRestartAdmin");
   if (btn) btn.disabled = true;
@@ -468,13 +605,14 @@ function renderNameRows() {
   const box = document.getElementById("nameRows");
   box.innerHTML = (STATE.monitors || []).map(m => `
     <div class="name-row">
-      <label class="fl" style="width:150px">${esc(m.primary ? "主屏" : m.device)} · ${m.width}×${m.height}</label>
+      <label class="fl" style="width:150px">${esc(monName(m))} · ${m.width}×${m.height}</label>
       <input type="text" data-dev="${esc(m.device)}" value="${esc(monName(m))}" placeholder="屏幕别名">
       <span class="card-desc">${esc(m.device)}</span>
     </div>`).join("");
   box.querySelectorAll("input[data-dev]").forEach(inp => {
     inp.addEventListener("input", () => {
       DRAFT.monitor_names[inp.dataset.dev] = inp.value.trim();
+      syncVisibleRows();          // 重渲染左栏前先收好未保存的行内编辑
       renderMonitors();
       renderConfigured();
       renderUnconfigured();
@@ -507,27 +645,29 @@ function cfgRowHtml(a) {
   const rule = DRAFT.rules[a.exe];
   if (Array.isArray(rule)) {
     return `<tr>
-      <td><div class="name">${esc(a.name)}<span class="badge">${rule.length} 条规则</span></div>
+      <td><div class="name">${esc(a.name)}${
+        a.running ? '<span class="badge live">运行中</span>' : ""}${
+        a.found ? "" : '<span class="badge">未扫描到</span>'}<span class="badge">${rule.length} 条规则</span></div>
           <div class="exe">${esc(keyLabel(a.exe))}</div></td>
-      <td colspan="3" class="card-desc">多条规则请在 config.json 中编辑</td>
-      <td class="act"><button class="mini ghost danger" data-remove="${esc(a.exe)}">移除</button></td>
+      <td colspan="3" class="card-desc">共 ${rule.length} 条条件，按顺序先命中先用；点「编辑」可增删、改条件或调顺序</td>
+      <td class="act"><button class="mini" data-edit="${esc(a.exe)}" title="多规则 / 条件编辑">编辑</button><button class="mini ghost danger" data-remove="${esc(a.exe)}">移除</button></td>
     </tr>`;
   }
   const t = rule.target || "default";
   const max = rule.maximize === undefined ? null : rule.maximize;
   return `<tr>
     <td><div class="name">${esc(a.name)}${a.running ? '<span class="badge live">运行中</span>' : ""}${
-      a.found ? "" : '<span class="badge">未扫描到</span>'}</div>
+      a.found ? "" : '<span class="badge">未扫描到</span>'}${
+      (rule.cmdline || rule.path) ? '<span class="badge">含命令行/路径条件</span>' : ""}</div>
         <div class="exe">${esc(keyLabel(a.exe))}</div></td>
-    <td class="sel"><select class="t" data-exe="${esc(a.exe)}">${targetOptions(t)}</select></td>
+    <td class="sel"><select class="t" data-exe="${esc(a.exe)}" data-orig="${esc(rule.target || "")}">${targetOptions(t)}</select></td>
     <td class="ti"><input class="tt" data-exe="${esc(a.exe)}" value="${esc(rule.title || "")}"
         placeholder="留空 = 全部窗口"></td>
     <td class="max"><select class="m" data-exe="${esc(a.exe)}">
-      <option value="inherit"${max === null ? " selected" : ""}>跟随</option>
-      <option value="yes"${max === true ? " selected" : ""}>是</option>
-      <option value="no"${max === false ? " selected" : ""}>否</option>
+      <option value="inherit"${max !== true ? " selected" : ""}>默认</option>
+      <option value="yes"${max === true ? " selected" : ""}>全屏</option>
     </select></td>
-    <td class="act"><button class="mini ghost danger" data-remove="${esc(a.exe)}">移除</button></td>
+    <td class="act"><button class="mini" data-edit="${esc(a.exe)}" title="多规则 / 条件编辑（标题、命令行、路径、顺序）">编辑</button><button class="mini ghost danger" data-remove="${esc(a.exe)}">移除</button></td>
   </tr>`;
 }
 
@@ -542,22 +682,110 @@ function renderConfigured() {
   body.innerHTML = list.map(cfgRowHtml).join("");
   body.querySelectorAll("button[data-remove]").forEach(b => {
     b.addEventListener("click", () => {
+      syncVisibleRows();          // 先收好其他行未保存的编辑，再删行重渲染
       delete DRAFT.rules[b.dataset.remove];
       renderAll();
     });
   });
+  body.querySelectorAll("button[data-edit]").forEach(b => {
+    b.addEventListener("click", () => openRuleEditor(b.dataset.edit));
+  });
+}
+
+// ---------- 多规则编辑（标题 / 命令行 / 路径条件 + 排序） ----------
+let _edit = null;   // { exe, rules: [ {...}, ... ] }
+
+function renderRuleEditor() {
+  if (!_edit) return;
+  document.getElementById("ruleModalName").textContent =
+    appInfo(_edit.exe).name + " · " + keyLabel(_edit.exe);
+  const body = document.getElementById("ruleModalBody");
+  if (!_edit.rules.length) {
+    body.innerHTML = `<div class="empty">当前没有规则，点「添加一条」新建；直接应用等同移除该程序的规则</div>`;
+    return;
+  }
+  body.innerHTML = _edit.rules.map((r, i) => `
+    <div class="rule-block" data-idx="${i}">
+      <div class="row">
+        <span class="rule-no">规则 ${i + 1}</span>
+        <span class="spacer" style="flex:1"></span>
+        <button class="mini" data-move="-1" data-idx="${i}"${i === 0 ? " disabled" : ""} title="上移（优先匹配）">↑</button>
+        <button class="mini" data-move="1" data-idx="${i}"${i === _edit.rules.length - 1 ? " disabled" : ""} title="下移">↓</button>
+        <button class="mini ghost danger" data-rdel="${i}">删除</button>
+      </div>
+      <div class="row">
+        <label class="fl" style="width:64px">打开在</label>
+        <select data-f="target">${targetOptions(r.target || "default", null, true)}</select>
+        <label class="fl">全屏</label>
+        <select data-f="maximize" title="全屏（最大化）">
+          <option value="inherit"${r.maximize !== true ? " selected" : ""}>默认</option>
+          <option value="yes"${r.maximize === true ? " selected" : ""}>全屏</option>
+        </select>
+      </div>
+      <div class="row">
+        <label class="fl" style="width:64px">标题包含</label>
+        <input type="text" data-f="title" value="${esc(r.title || "")}" placeholder="留空 = 不限制">
+      </div>
+      <div class="row">
+        <label class="fl" style="width:64px">命令行包含</label>
+        <input type="text" data-f="cmdline" value="${esc(r.cmdline || "")}" placeholder="留空 = 不限制，如 --user-data-dir=...work">
+      </div>
+      <div class="row">
+        <label class="fl" style="width:64px">路径包含</label>
+        <input type="text" data-f="path" value="${esc(r.path || "")}" placeholder="留空 = 不限制，如 D:\\Games\\">
+      </div>
+    </div>`).join("");
+}
+
+function openRuleEditor(exe) {
+  syncVisibleRows();
+  const cur = DRAFT.rules[exe];
+  const list = Array.isArray(cur) ? clone(cur) : [clone(cur || {})];
+  _edit = { exe, rules: list };
+  renderRuleEditor();
+  document.getElementById("ruleModal").hidden = false;
+}
+
+function closeRuleEditor() {
+  _edit = null;
+  document.getElementById("ruleModal").hidden = true;
+}
+
+function applyRuleEditor() {
+  if (!_edit) return;
+  const exe = _edit.exe;
+  const list = _edit.rules;
+  if (!list.length) delete DRAFT.rules[exe];
+  else if (list.length === 1) DRAFT.rules[exe] = list[0];
+  else DRAFT.rules[exe] = list;
+  closeRuleEditor();
+  renderAll();
+  toast(list.length > 1
+    ? `已更新 ${list.length} 条规则，点「保存并应用」后生效`
+    : "规则已更新，点「保存并应用」后生效");
 }
 
 // ---------- 右栏：未配置（直接选屏，保存后自动进左栏） ----------
+function hasPending(exe) {
+  return !!(DRAFT.pending[exe] || DRAFT.pendingMax[exe]);
+}
+// 「所有应用」列表里的系统组件 / 商店应用：默认收起，勾选「显示系统/商店应用」再列出
+function isSystemApp(a) {
+  return String(a.exe || "").toLowerCase().startsWith("uwp:") || a.source === "apps";
+}
+let _sysHidden = 0;
 function unconfiguredList() {
   const q = document.getElementById("q").value.trim().toLowerCase();
+  const showSystem = document.getElementById("showSystem").checked;
   const map = new Map();
   (STATE.orphans || []).forEach(o => {
     if (DRAFT.rules[o.key] || DRAFT.hidden.has(o.key)) return;
     const info = appInfo(o.key);
+    const known = (STATE.apps || []).find(x => x.exe === o.key);
     map.set(o.key, {
       exe: o.key,
       name: o.title || info.name,
+      source: known ? known.source : "",
       orphan: true,
       count: o.count || 1,
       running: info.running,
@@ -567,22 +795,32 @@ function unconfiguredList() {
   (STATE.apps || []).forEach(a => {
     if (DRAFT.rules[a.exe] || DRAFT.hidden.has(a.exe) || map.has(a.exe)) return;
     map.set(a.exe, {
-      exe: a.exe, name: a.name, running: !!a.running,
+      exe: a.exe, name: a.name, source: a.source || "", running: !!a.running,
       orphan: false, count: 0, order: a.running ? 1 : 2,
     });
   });
-  return [...map.values()]
-    .filter(a => !q || a.name.toLowerCase().includes(q) || a.exe.toLowerCase().includes(q))
-    .sort((a, b) => a.order - b.order || a.name.toLowerCase().localeCompare(b.name.toLowerCase(), "zh"));
+  const all = [...map.values()]
+    .filter(a => !q || a.name.toLowerCase().includes(q) || a.exe.toLowerCase().includes(q));
+  let hidden = 0;
+  const list = all.filter(a => {
+    if (showSystem || !isSystemApp(a)) return true;
+    hidden += 1;
+    return false;
+  });
+  _sysHidden = hidden;
+  return list.sort((a, b) =>
+    a.order - b.order || a.name.toLowerCase().localeCompare(b.name.toLowerCase(), "zh"));
 }
 
 function renderUnconfigured() {
   syncPendingSelections();
   const list = unconfiguredList();
-  document.getElementById("uncfgCount").textContent = list.length;
+  document.getElementById("uncfgCount").textContent =
+    list.length + (_sysHidden ? `（另收起 ${_sysHidden} 个系统/商店应用）` : "");
   const box = document.getElementById("uncfgBox");
   if (!list.length) {
-    box.innerHTML = `<div class="empty">没有未配置的程序</div>`;
+    box.innerHTML = `<div class="empty">没有未配置的程序${
+      _sysHidden ? `<br>还有 ${_sysHidden} 个系统/商店应用已收起，勾选上方「显示系统/商店应用」可查看` : ""}</div>`;
     return;
   }
   box.innerHTML = `<table><tbody>${list.map(a => `
@@ -591,11 +829,15 @@ function renderUnconfigured() {
         <div class="name">${esc(a.name)}${
           a.orphan ? '<span class="badge">最近打开 ' + a.count + ' 次</span>' : ""}${
           a.running ? '<span class="badge live">运行中</span>' : ""}${
-          DRAFT.pending[a.exe] ? '<span class="badge pending">待保存</span>' : ""}</div>
+          hasPending(a.exe) ? '<span class="badge pending">待保存</span>' : ""}</div>
         <div class="exe">${esc(keyLabel(a.exe))}</div>
       </td>
       <td class="sel"><select class="t" data-pending="${esc(a.exe)}">${
-        targetOptions(DRAFT.pending[a.exe] || "", "选择目标屏…")}</select></td>
+        targetOptions(DRAFT.pending[a.exe] || "", "选择目标屏…", false)}</select></td>
+      <td class="max"><select class="m" data-pending-max="${esc(a.exe)}" title="全屏（最大化）">
+        <option value="inherit"${DRAFT.pendingMax[a.exe] !== "yes" ? " selected" : ""}>默认</option>
+        <option value="yes"${DRAFT.pendingMax[a.exe] === "yes" ? " selected" : ""}>全屏</option>
+      </select></td>
       <td class="act"><button class="mini ghost" data-hide="${esc(a.exe)}" title="从扫描列表隐藏">隐藏</button></td>
     </tr>`).join("")}</tbody></table>`;
   box.querySelectorAll("select[data-pending]").forEach(sel => {
@@ -607,11 +849,21 @@ function renderUnconfigured() {
       renderUnconfigured();
     });
   });
+  box.querySelectorAll("select[data-pending-max]").forEach(sel => {
+    sel.addEventListener("change", () => {
+      syncVisibleRows();
+      const exe = sel.dataset.pendingMax;
+      if (sel.value === "inherit") delete DRAFT.pendingMax[exe];
+      else DRAFT.pendingMax[exe] = sel.value;
+      renderUnconfigured();
+    });
+  });
   box.querySelectorAll("button[data-hide]").forEach(b => {
     b.addEventListener("click", () => {
       syncVisibleRows();
       DRAFT.hidden.add(b.dataset.hide);
       delete DRAFT.pending[b.dataset.hide];
+      delete DRAFT.pendingMax[b.dataset.hide];
       renderAll();
       toast("已隐藏，可在「高级 → 恢复全部隐藏」找回");
     });
@@ -632,11 +884,16 @@ function syncVisibleRows() {
     if (!DRAFT.rules[exe] || Array.isArray(DRAFT.rules[exe])) return;
     const r = DRAFT.rules[exe];
     const t = sel.value;
+    const orig = sel.dataset.orig || "";
     const mSel = document.querySelector(`#cfgRows select.m[data-exe="${cssEsc(exe)}"]`);
     const mv = mSel ? mSel.value : "inherit";
     const tSel = document.querySelector(`#cfgRows input.tt[data-exe="${cssEsc(exe)}"]`);
     const tv = tSel ? tSel.value.trim() : "";
-    if (t === "default") delete r.target; else r.target = t;
+    // 用户没动目标屏下拉时保留原写法（secondary / monitor:N 等相对语义），
+    // 不因为打开过设置页保存就把规则悄悄绑死成 device:\\.\DISPLAYn
+    if (t === "default") delete r.target;
+    else if (orig && orig !== "default" && sameTarget(t, resolvedTargetValue(orig))) r.target = orig;
+    else r.target = t;
     if (mv === "inherit") delete r.maximize; else r.maximize = mv === "yes";
     if (tv) r.title = tv; else delete r.title;
   });
@@ -647,14 +904,74 @@ function syncPendingSelections() {
     if (sel.value) DRAFT.pending[exe] = sel.value;
     else delete DRAFT.pending[exe];
   });
+  document.querySelectorAll("#uncfgBox select[data-pending-max]").forEach(sel => {
+    const exe = sel.dataset.pendingMax;
+    if (sel.value === "inherit") delete DRAFT.pendingMax[exe];
+    else DRAFT.pendingMax[exe] = sel.value;
+  });
 }
 
 function renderAll() {
   renderMonitors();
   renderAdminBar();
+  renderGuideBar();
   renderConfigured();
   renderUnconfigured();
   renderHiddenInfo();
+  renderScanDirs();
+  renderEvents(STATE.events || []);
+}
+
+// ---------- 手动添加扫描路径 ----------
+function renderScanDirs() {
+  const box = document.getElementById("scanDirChips");
+  const dirs = DRAFT.scan_dirs || [];
+  if (!dirs.length) {
+    box.innerHTML = `<span class="card-desc">未手动添加</span>`;
+    return;
+  }
+  box.innerHTML = dirs.map(p =>
+    `<span class="chip" title="${esc(p)}">${esc(p)}<button class="chip-x" data-rmdir="${esc(p)}" title="从扫描列表移除">×</button></span>`
+  ).join("");
+  box.querySelectorAll("button[data-rmdir]").forEach(b => {
+    b.addEventListener("click", () => updateScanDir("remove", b.dataset.rmdir));
+  });
+}
+
+async function updateScanDir(action, path) {
+  try {
+    const r = await api("/api/scan_dirs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, path }),
+    });
+    const j = await r.json();
+    if (!j.ok) { toast(j.error || "操作失败", true); return; }
+    syncVisibleRows();
+    STATE.apps = j.apps || STATE.apps;
+    STATE.config.scan_dirs = j.scan_dirs || [];
+    DRAFT.scan_dirs = [...(j.scan_dirs || [])];
+    renderAll();
+    toast(action === "add"
+      ? `已加入扫描，共 ${STATE.apps.length} 个程序`
+      : "已从扫描列表移除");
+  } catch (e) {
+    toast("操作失败：" + e, true);
+  }
+}
+
+// ---------- 最近事件 ----------
+let _eventsSig = "";
+function renderEvents(lines) {
+  const box = document.getElementById("eventsBox");
+  const src = lines || [];
+  _eventsSig = src.join("\n");
+  const list = src.slice().reverse();   // 最新在最上面
+  if (!list.length) {
+    box.innerHTML = `<div class="empty">暂无事件记录</div>`;
+    return;
+  }
+  box.innerHTML = list.map(l => `<div>${esc(l)}</div>`).join("");
 }
 
 function orphanSig(list) {
@@ -666,16 +983,26 @@ async function loadState() {
   const r = await api("/api/state");
   STATE = await r.json();
   _orphanSig = orphanSig(STATE.orphans);
+  // 屏幕别名按设备名大小写不敏感归一到规范设备名，避免 \\.\display2 和 \\.\DISPLAY2 两份键
+  const devByLower = {};
+  (STATE.monitors || []).forEach(m => { devByLower[String(m.device).toLowerCase()] = m.device; });
+  const cfgNames = {};
+  Object.keys(STATE.config.monitor_names || {}).forEach(k => {
+    cfgNames[devByLower[String(k).toLowerCase()] || k] = STATE.config.monitor_names[k];
+  });
   DRAFT = {
     rules: clone(STATE.config.rules),
     hidden: new Set(STATE.config.hidden_exe || []),
     pending: {},
-    monitor_names: clone(STATE.config.monitor_names || {}),
+    pendingMax: {},
+    monitor_names: cfgNames,
+    scan_dirs: Array.isArray(STATE.config.scan_dirs) ? [...STATE.config.scan_dirs] : [],
   };
   const cfg = STATE.config || {};
   document.getElementById("enabled").checked = !!cfg.enabled;
   document.getElementById("defaultMax").checked = cfg.default_maximize === true;
   document.getElementById("sweepPullback").checked = cfg.sweep_pullback !== false;
+  document.getElementById("showSystem").checked = localStorage.getItem("ap_show_system") === "1";
   document.getElementById("ignoreTitles").value = (cfg.ignore_titles || []).join(", ");
   document.getElementById("ignoreCmdlines").value = (cfg.ignore_cmdlines || []).join(", ");
   document.getElementById("smallRatio").value = cfg.small_window_ratio == null ? 0.25 : cfg.small_window_ratio;
@@ -691,9 +1018,15 @@ async function loadState() {
 function collect() {
   syncVisibleRows();
   syncPendingSelections();
-  // 右栏选好目标屏的程序，保存时一次性变为正式规则并移到左栏
-  Object.keys(DRAFT.pending).forEach(exe => {
-    if (!DRAFT.rules[exe]) DRAFT.rules[exe] = { target: DRAFT.pending[exe] };
+  // 右栏选好目标屏/是否全屏的程序，保存时一次性变为正式规则并移到左栏
+  Object.keys(DRAFT.pending).concat(Object.keys(DRAFT.pendingMax)).forEach(exe => {
+    if (DRAFT.rules[exe]) return;
+    const r = {};
+    const t = DRAFT.pending[exe];
+    // 只选了「默认」/没选任何项时不生成空规则：未配置本来就跟随全局默认
+    if (t && t !== "default") r.target = t;
+    if (DRAFT.pendingMax[exe] === "yes") r.maximize = true;
+    if (Object.keys(r).length) DRAFT.rules[exe] = r;
   });
   const splitList = id => document.getElementById(id).value
     .split(/[,，]/).map(s => s.trim()).filter(Boolean);
@@ -705,6 +1038,7 @@ function collect() {
     ignore_titles: splitList("ignoreTitles"),
     ignore_cmdlines: splitList("ignoreCmdlines"),
     hidden_exe: [...DRAFT.hidden],
+    scan_dirs: [...(DRAFT.scan_dirs || [])],
     monitor_names: clone(DRAFT.monitor_names),
     small_window_ratio: Number(document.getElementById("smallRatio").value) || 0,
     small_window_size: [
@@ -717,7 +1051,7 @@ function collect() {
 
 async function save() {
   const body = collect();
-  const pendingCount = Object.keys(DRAFT.pending).length;
+  const pendingCount = new Set([...Object.keys(DRAFT.pending), ...Object.keys(DRAFT.pendingMax)]).size;
   const r = await api("/api/config", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -727,6 +1061,7 @@ async function save() {
   if (j.ok) {
     STATE.config = Object.assign({}, STATE.config, body);
     DRAFT.pending = {};
+    DRAFT.pendingMax = {};
     renderAll();
     toast(pendingCount ? `已保存，${pendingCount} 个程序已加入左栏并生效` : "已保存，规则立即生效");
   } else {
@@ -738,6 +1073,7 @@ async function rescan() {
   toast("正在扫描…");
   const r = await api("/api/rescan", { method: "POST" });
   const j = await r.json();
+  syncVisibleRows();            // 扫描重渲染前先收好未保存的行内编辑
   STATE.apps = j.apps || [];
   renderAll();
   toast(`扫描完成，共 ${STATE.apps.length} 个程序`);
@@ -755,6 +1091,79 @@ document.getElementById("q").addEventListener("input", () => { syncVisibleRows()
 document.getElementById("save").addEventListener("click", save);
 document.getElementById("rescan").addEventListener("click", rescan);
 document.getElementById("reload").addEventListener("click", loadState);
+document.getElementById("showSystem").addEventListener("change", (e) => {
+  localStorage.setItem("ap_show_system", e.target.checked ? "1" : "0");
+  renderUnconfigured();
+});
+document.getElementById("addProgram").addEventListener("click", () => {
+  const p = prompt("输入程序 exe 的完整路径（资源管理器地址栏可复制）：\n例如 D:\\Games\\Foo\\Foo.exe");
+  if (p && p.trim()) updateScanDir("add", p.trim());
+});
+document.getElementById("addScanDir").addEventListener("click", () => {
+  const p = prompt("输入要额外扫描的文件夹路径：\n例如 D:\\GreenApps\\MyTool");
+  if (p && p.trim()) updateScanDir("add", p.trim());
+});
+document.getElementById("refreshEvents").addEventListener("click", async () => {
+  try {
+    const r = await api("/api/state");
+    const s = await r.json();
+    renderEvents(s.events || []);
+  } catch (e) {
+    toast("刷新事件失败：" + e, true);
+  }
+});
+
+// 多规则编辑弹层事件（委托，重渲染后不用重新绑定）
+document.getElementById("ruleModalBody").addEventListener("input", (e) => {
+  const inp = e.target.closest("input[data-f]");
+  if (!inp || !_edit) return;
+  const r = _edit.rules[+inp.closest(".rule-block").dataset.idx];
+  const f = inp.dataset.f;
+  const v = inp.value.trim();
+  if (v) r[f] = v; else delete r[f];
+});
+document.getElementById("ruleModalBody").addEventListener("change", (e) => {
+  const sel = e.target.closest("select[data-f]");
+  if (!sel || !_edit) return;
+  const r = _edit.rules[+sel.closest(".rule-block").dataset.idx];
+  const f = sel.dataset.f;
+  if (f === "target") {
+    // 只在用户主动改了下拉时才落成具体写法；没动过的规则保持原写法（secondary 等）
+    if (sel.value === "default") delete r.target; else r.target = sel.value;
+  } else if (f === "maximize") {
+    if (sel.value === "yes") r.maximize = true; else delete r.maximize;
+  }
+});
+document.getElementById("ruleModalBody").addEventListener("click", (e) => {
+  if (!_edit) return;
+  const mv = e.target.closest("button[data-move]");
+  if (mv) {
+    const i = +mv.dataset.idx;
+    const j = i + (+mv.dataset.move);
+    if (j < 0 || j >= _edit.rules.length) return;
+    const tmp = _edit.rules[i];
+    _edit.rules[i] = _edit.rules[j];
+    _edit.rules[j] = tmp;
+    renderRuleEditor();
+    return;
+  }
+  const del = e.target.closest("button[data-rdel]");
+  if (del) {
+    _edit.rules.splice(+del.dataset.rdel, 1);
+    renderRuleEditor();
+  }
+});
+document.getElementById("ruleAdd").addEventListener("click", () => {
+  if (!_edit) return;
+  _edit.rules.push({});
+  renderRuleEditor();
+});
+document.getElementById("ruleApply").addEventListener("click", applyRuleEditor);
+document.getElementById("ruleCancel").addEventListener("click", closeRuleEditor);
+document.getElementById("ruleModalClose").addEventListener("click", closeRuleEditor);
+document.getElementById("ruleModal").addEventListener("click", (e) => {
+  if (e.target.id === "ruleModal") closeRuleEditor();
+});
 document.getElementById("restoreHidden").addEventListener("click", () => {
   syncVisibleRows();
   DRAFT.hidden.clear();
@@ -819,6 +1228,7 @@ setInterval(async () => {
     if (`${STATE.needs_admin}|${STATE.elevated}|${(STATE.blocked_exes || []).join(",")}` !== prevAdmin) {
       renderAdminBar();
     }
+    if ((s.events || []).join("\n") !== _eventsSig) renderEvents(s.events || []);
     const list = s.orphans || [];
     const sig = orphanSig(list);
     if (sig === _orphanSig) return;   // 没变化就不重建右栏，避免关掉正在展开的下拉

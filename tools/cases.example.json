@@ -2,18 +2,18 @@
   {
     "name": "计算器",
     "launch": "shell:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
-    "expect": "secondary",
-    "source": "default",
+    "expect": "keep",
+    "source": "none",
     "wait": 40,
-    "note": "UWP：用 shell:<AUMID> 启动，窗口由 ApplicationFrameHost 承载"
+    "note": "UWP：用 shell:<AUMID> 启动，窗口由 ApplicationFrameHost 承载；没配规则时默认不干预（keep）"
   },
   {
     "name": "记事本",
     "launch": "shell:Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
-    "expect": "secondary",
-    "source": "default",
+    "expect": "keep",
+    "source": "none",
     "wait": 40,
-    "note": "UWP"
+    "note": "expect 三种取值：primary 主屏 / secondary 副屏 / keep 保持原位（不移动、不改尺寸）"
   },
   {
     "name": "Edge",

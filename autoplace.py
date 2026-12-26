@@ -5,7 +5,7 @@ MIT License. 零第三方依赖，只要求 Windows 10/11 + Python 3.9+。
 用法：
     pythonw autoplace.py       # 常驻托盘（推荐）
     python  autoplace.py --debug  # 前台运行并打印日志
-    pythonw autoplace.py --install / --uninstall   # 开机自启
+    AutoPlace.exe --install-autostart / --uninstall-autostart  # 一键开机自启（自动请求提权）
 """
 
 import copy
@@ -27,7 +27,7 @@ import scanner            # noqa: E402
 import webui              # noqa: E402
 import winapi             # noqa: E402
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 IS_FROZEN = bool(getattr(sys, "frozen", False))   # PyInstaller 打包版
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -56,6 +56,7 @@ DOG_PID = os.path.join(DATA_DIR, "watchdog.pid")
 DISABLED_FLAG = os.path.join(DATA_DIR, "disabled.flag")    # 存在 = 用户主动退出，看护别拉起
 EVENTS_LOG = os.path.join(DATA_DIR, "events.log")
 ADMIN_TIP_FLAG = os.path.join(DATA_DIR, "admin_tip.flag")  # 已提示过「普通权限无法移动提权窗口」
+GUIDE_FLAG = os.path.join(DATA_DIR, "guide.flag")          # 已做过首次启动引导（打开设置页 + 托盘气泡）
 
 HEARTBEAT_SEC = 10
 GUARD_SEC = 15
@@ -108,6 +109,7 @@ DEFAULT_CONFIG = {
     "rules": {},
     "ignore_exe": DEFAULT_IGNORE,
     "hidden_exe": [],          # 设置页里主动隐藏的扫描项（仅界面隐藏，不影响窗口定位）
+    "scan_dirs": [],           # 设置页手动添加的程序 exe / 文件夹（自定义扫描来源）
     "monitor_names": {},       # 设备名 -> 用户自定义别名，如 \\.\DISPLAY2 = "副屏1"
     "ignore_titles": [],       # 标题包含这些文字的窗口完全不接管（如别的窗口工具管的窗口）
     "ignore_cmdlines": [],     # 命令行包含这些文字的进程完全不接管（如 Edge 指定 profile）
@@ -149,6 +151,24 @@ def event(msg):
             f.write(f"{stamp} [main] {msg}\n")
     except OSError:
         pass
+
+
+def read_recent_events(limit=15, path=None, max_bytes=64 * 1024):
+    """读事件日志最后 limit 行（只从文件尾读，日志再大也不整份加载）。"""
+    target = path or EVENTS_LOG
+    try:
+        with open(target, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start = max(0, size - max_bytes)
+            f.seek(start)
+            data = f.read()
+    except OSError:
+        return []
+    lines = data.decode("utf-8", "replace").splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]     # 第一行可能从半截开始
+    return [ln for ln in lines if ln.strip()][-limit:]
 
 
 def _touch(path):
@@ -260,6 +280,7 @@ def _default_config():
     cfg["rules"] = {}
     cfg["ignore_exe"] = list(DEFAULT_IGNORE)
     cfg["hidden_exe"] = []
+    cfg["scan_dirs"] = []
     cfg["monitor_names"] = {}
     cfg["ignore_titles"] = []
     cfg["ignore_cmdlines"] = []
@@ -272,7 +293,12 @@ def _clean_rule(d):
     r = {str(a).lower(): b for a, b in d.items()}
     t = r.get("target")
     if isinstance(t, str):
-        r["target"] = t.strip().lower()
+        t = t.strip().lower()
+        if t == "default":
+            # 界面里的「默认」表示跟随全局默认，不写死成无效 target
+            r.pop("target", None)
+        else:
+            r["target"] = t
     return r
 
 
@@ -382,10 +408,30 @@ def load_config():
 # 配置文件里认得的字段（用于判断导入的 JSON 是不是 AutoPlace 配置）
 CONFIG_KEYS = (
     "enabled", "default_target", "default_maximize", "rules", "ignore_exe",
-    "hidden_exe", "monitor_names", "ignore_titles", "ignore_cmdlines",
+    "hidden_exe", "scan_dirs", "monitor_names", "ignore_titles", "ignore_cmdlines",
     "sweep_pullback", "small_window_ratio", "small_window_size",
     "recheck_ms", "autostart",
 )
+
+
+def _normalize_scan_dirs(raw):
+    """scan_dirs：去空白、去空项、按忽略大小写去重，保留用户原写法。"""
+    out = []
+    seen = set()
+    if not isinstance(raw, list):
+        return out
+    for x in raw:
+        if not isinstance(x, str):
+            continue
+        p = x.strip().strip('"')
+        if not p:
+            continue
+        key = os.path.normcase(p.rstrip("\\/"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
 
 
 def _merge_config(cfg, data):
@@ -407,6 +453,8 @@ def _merge_config(cfg, data):
         cfg["ignore_exe"] = [str(x) for x in data["ignore_exe"] if x]
     if isinstance(data.get("hidden_exe"), list):
         cfg["hidden_exe"] = [str(x).lower() for x in data["hidden_exe"] if x]
+    if isinstance(data.get("scan_dirs"), list):
+        cfg["scan_dirs"] = _normalize_scan_dirs(data["scan_dirs"])
     for k in ("ignore_titles", "ignore_cmdlines"):
         if isinstance(data.get(k), list):
             cfg[k] = [str(x) for x in data[k] if x]
@@ -636,6 +684,78 @@ def autostart_installed():
         return False
 
 
+def _cli_say(msg):
+    """命令行子命令的输出：有控制台就打印，没有（pythonw / 窗口化 exe）弹提示框。"""
+    try:
+        log(msg)
+    except Exception:
+        pass
+    try:
+        if sys.stdout is not None:
+            print(msg, flush=True)
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.MessageBoxW(None, msg, "AutoPlace", 0x40)   # MB_ICONINFORMATION
+    except Exception:
+        pass
+
+
+def _update_cfg_autostart(enable):
+    """把配置里的 autostart 同步成真实状态（start() 会按它重新断言自启）。"""
+    try:
+        cfg = load_config()
+        cfg["autostart"] = bool(enable)
+        save_config(cfg)
+    except Exception as e:
+        log("同步 autostart 配置失败：%r" % e)
+
+
+def _autostart_cli(enable):
+    """--install-autostart / --uninstall-autostart（以及旧的 --install / --uninstall）。
+
+    已是管理员：直接执行（安装会注册「登录时以最高权限运行」的计划任务，并清掉 Run 键）。
+    不是管理员：先用 UAC 把自己以管理员身份带同一参数重启；UAC 被拒时安装退而写
+    普通权限的 Run 键（能自启但挪不动管理员程序的窗口），卸载则如实报失败。
+    返回退出码。
+    """
+    if enable and task_installed():
+        _update_cfg_autostart(True)
+        _cli_say("开机自启已安装：登录时以管理员权限启动（计划任务 %s）。" % TASK_NAME)
+        return 0
+    if not winapi.self_elevated():
+        spec = "--install-autostart" if enable else "--uninstall-autostart"
+        # 安装总是希望走最高权限计划任务；卸载只有删计划任务时才需要管理员
+        if (enable or task_installed()) and winapi.relaunch_as_admin(spec):
+            _cli_say("已发起管理员提权（%s）：请在 UAC 弹窗点「是」，确认后自动完成。" % spec)
+            return 0
+        # UAC 被拒：安装退回普通权限 Run 键，卸载只能删 Run 键
+        ok = set_autostart(enable)
+        _update_cfg_autostart(enable if ok else not enable)
+        if enable:
+            _cli_say("未获得管理员权限，已用普通权限登记开机自启（Run 键）。"
+                     "注意：这样启动的 AutoPlace 无法移动以管理员运行的程序的窗口。"
+                     if ok else "开机自启安装失败：UAC 被拒绝，且写入 Run 键也失败，详见 %s" % EVENTS_LOG)
+        else:
+            _cli_say("开机自启已关闭。" if ok else
+                     "关闭开机自启失败：计划任务需要管理员权限才能删除，详见 %s" % EVENTS_LOG)
+        return 0 if ok else 1
+
+    ok = set_autostart(enable)
+    _update_cfg_autostart(enable if ok else not enable)
+    if enable:
+        if ok and task_installed(force=True):
+            _cli_say("开机自启已安装：登录时以管理员权限启动（计划任务 %s）。" % TASK_NAME)
+        elif ok:
+            _cli_say("开机自启已安装（Run 键）。")
+        else:
+            _cli_say("开机自启安装失败，详见 %s" % EVENTS_LOG)
+    else:
+        _cli_say("开机自启已移除。" if ok else "开机自启移除失败，详见 %s" % EVENTS_LOG)
+    return 0 if ok else 1
+
+
 # ---------------------------------------------------------------- 浏览器
 
 def _user_install(rel):
@@ -837,6 +957,7 @@ class Engine:
         self.seen = set()            # (hwnd, pid) 处理过的窗口，仅用于巡检去重
         self.user_moved = set()      # (hwnd, pid) 用户亲手拖过/缩放过，绝不回拉
         self.user_moved_keys = {}    # "exe|title" -> 最后记录时间，重启后仍尊重用户意图
+        self._moved_save_ts = 0.0    # 意图文件最近落盘时间（节流用）
         self.unmovable_exes = {}     # exe -> (ts, 原因)，提权失败按 exe 静默跳过，避免刷屏
         self._no_max = set()         # (hwnd, pid) 无法最大化的窗口，后续按不最大化处理
         self._load_user_moved()
@@ -910,9 +1031,10 @@ class Engine:
         return auto_monitor_names_from(self.get_monitors())
 
     def monitor_name(self, device):
-        custom = (self.cfg.get("monitor_names") or {}).get(device)
-        if custom and str(custom).strip():
-            return str(custom).strip()
+        custom = {str(k).lower(): v for k, v in (self.cfg.get("monitor_names") or {}).items()}
+        hit = custom.get(str(device).lower())
+        if hit and str(hit).strip():
+            return str(hit).strip()
         return self.auto_monitor_names().get(device, device)
 
     # ---------------- 用户意图持久化（exe + 标题，不依赖 hwnd）
@@ -929,14 +1051,14 @@ class Engine:
         return exe + "|" + title
 
     def _load_user_moved(self):
+        # 手动拖动/缩放记忆永久有效，只在托盘「清除手动位置记忆」或超过条数上限时淘汰
         try:
             with open(USER_MOVED_FILE, encoding="utf-8") as f:
                 data = json.load(f)
-            cutoff = time.time() - 30 * 86400
             items = data.get("items", []) if isinstance(data, dict) else []
             self.user_moved_keys = {
-                str(x["key"]): float(x.get("ts", 0)) for x in items
-                if isinstance(x, dict) and x.get("key") and x.get("ts", 0) > cutoff
+                str(x["key"]): float(x.get("ts", 0) or 0) for x in items
+                if isinstance(x, dict) and x.get("key")
             }
         except (OSError, ValueError, TypeError):
             self.user_moved_keys = {}
@@ -944,10 +1066,10 @@ class Engine:
     def _save_user_moved(self):
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
-            cutoff = time.time() - 30 * 86400
-            items = [{"key": k, "ts": ts} for k, ts in self.user_moved_keys.items()
-                     if ts > cutoff]
-            items = sorted(items, key=lambda x: -x["ts"])[:200]
+            items = sorted(
+                ({"key": k, "ts": ts} for k, ts in self.user_moved_keys.items()),
+                key=lambda x: -x["ts"]
+            )[:200]
             tmp = USER_MOVED_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"items": items}, f, ensure_ascii=False)
@@ -961,15 +1083,21 @@ class Engine:
 
         浏览器切标签、聊天软件换会话都会改标题，只记拖动那一刻的标题的话，
         下次巡检/重启就会因为标题对不上把窗口拉回去。
+        落盘做 15 秒节流：标题频繁变化的窗口（播放器、浏览器）不至于反复写文件。
         """
         key = self._intent_key(hwnd, pid)
         if key and key not in self.user_moved_keys:
-            self.user_moved_keys[key] = time.time()
-            self._save_user_moved()
+            now = time.time()
+            self.user_moved_keys[key] = now
+            if now - self._moved_save_ts >= 15:
+                self._moved_save_ts = now
+                self._save_user_moved()
 
     def clear_user_moved(self):
+        """只是清空内存与文件；不写空文件，避免下次保存又读回旧条目。"""
         self.user_moved.clear()
         self.user_moved_keys.clear()
+        self._moved_save_ts = time.time()
         try:
             os.remove(USER_MOVED_FILE)
         except OSError:
@@ -1067,6 +1195,7 @@ class Engine:
         hwnd = int(hwnd)
         pid = self._pid_of(hwnd)
         self.user_moved.add((hwnd, pid))
+        self._moved_save_ts = 0.0     # 用户刚拖完：不吃节流，立即落盘
         self._remember_moved_key(hwnd, pid)
 
     def start_worker(self):
@@ -1206,7 +1335,7 @@ class Engine:
             title_raw = tbuf.value
             title = title_raw.lower()
 
-            # 标题黑名单：别的窗口工具（如 wb-panel）管着的窗口，完全不接管
+            # 标题黑名单：别的窗口工具（如 other-tool）管着的窗口，完全不接管
             if any(t and t.lower() in title for t in self.cfg.get("ignore_titles", [])):
                 return
             # 命令行黑名单：按 Edge profile / 启动参数排除特定实例
@@ -1358,6 +1487,7 @@ class Engine:
         with self.orphans_lock:
             cur = self.orphans.get(ident)
             if cur:
+                cur["alive"] = now      # 巡检保活：窗口还开着就不该因 TTL 过期消失
                 if not count:
                     return
                 # 同一窗口反复触发事件（切标题、纠偏复查）不重复计数
@@ -1370,7 +1500,8 @@ class Engine:
                     cur["title"] = title
             else:
                 self.orphans[ident] = {"exe": exe, "path": path, "title": title,
-                                       "ts": now, "count": 1, "last_count": now}
+                                       "ts": now, "alive": now,
+                                       "count": 1, "last_count": now}
                 if len(self.orphans) > 40:
                     oldest = min(self.orphans, key=lambda k: self.orphans[k]["ts"])
                     self.orphans.pop(oldest, None)
@@ -1378,7 +1509,8 @@ class Engine:
     def orphan_list(self, limit=12, ttl=3600):
         now = time.time()
         with self.orphans_lock:
-            for k in [k for k, v in self.orphans.items() if now - v["ts"] > ttl]:
+            for k in [k for k, v in self.orphans.items()
+                      if now - max(v.get("alive", 0), v["ts"]) > ttl]:
                 self.orphans.pop(k, None)
             items = [(k, dict(v)) for k, v in self.orphans.items()]
         items.sort(key=lambda kv: -kv[1]["ts"])
@@ -1430,11 +1562,11 @@ class Engine:
     APPS_TTL = 30
 
     def apps(self, force=False):
-        """扫描结果缓存：设置页每 6 秒轮询 state，不该每次都全量扫开始菜单/注册表/AppsFolder。"""
+        """扫描结果缓存：设置页每 6 秒轮询 state，不该每次都全量扫开始菜单/桌面/注册表/Program Files/AppsFolder。"""
         now = time.time()
         with self._apps_lock:
             if force or self._apps_cache is None or now - self._apps_ts > self.APPS_TTL:
-                self._apps_cache = scanner.scan_all()
+                self._apps_cache = scanner.scan_all(self.cfg.get("scan_dirs") or [])
                 self._apps_ts = now
             return self._apps_cache
 
@@ -1443,10 +1575,11 @@ class Engine:
         # 不在后端按 hidden_exe 过滤：设置页靠全量列表找回隐藏项
         apps = [a for a in self.apps() if a["exe"].lower() not in ignore]
         auto_names = self.auto_monitor_names()
-        custom_names = self.cfg.get("monitor_names") or {}
+        custom_names = {str(k).lower(): v for k, v in (self.cfg.get("monitor_names") or {}).items()}
         monitors = []
         for m in scanner.monitor_summary():
-            m["name"] = custom_names.get(m["device"]) or auto_names.get(m["device"], m["label"])
+            m["name"] = (custom_names.get(str(m["device"]).lower())
+                         or auto_names.get(m["device"], m["label"]))
             monitors.append(m)
         now = time.time()
         blocked = sorted(e for e, (ts, why) in self.unmovable_exes.items()
@@ -1456,6 +1589,7 @@ class Engine:
             "apps": apps,
             "config": self.cfg,
             "orphans": self.orphan_list(),
+            "events": read_recent_events(15),
             "running": True,
             "version": APP_VERSION,
             "elevated": winapi.self_elevated(),
@@ -1470,16 +1604,21 @@ class Engine:
         cfg = copy.deepcopy(self.cfg)
         if "enabled" in data and isinstance(data["enabled"], bool):
             cfg["enabled"] = data["enabled"]
-        if "default_target" in data and _valid_target(data["default_target"]):
+        if "default_target" in data:
+            if not _valid_target(data["default_target"]):
+                log(f"保存被拒绝：无效的默认目标屏 {data['default_target']!r}")
+                return False
             cfg["default_target"] = str(data["default_target"]).strip().lower()
-        if "default_maximize" in data:
-            cfg["default_maximize"] = bool(data["default_maximize"])
+        if "default_maximize" in data and isinstance(data["default_maximize"], bool):
+            cfg["default_maximize"] = data["default_maximize"]
         if isinstance(data.get("ignore_titles"), list):
             cfg["ignore_titles"] = [str(x) for x in data["ignore_titles"] if x]
         if isinstance(data.get("ignore_cmdlines"), list):
             cfg["ignore_cmdlines"] = [str(x) for x in data["ignore_cmdlines"] if x]
         if isinstance(data.get("hidden_exe"), list):
             cfg["hidden_exe"] = [str(x).lower() for x in data["hidden_exe"] if x]
+        if isinstance(data.get("scan_dirs"), list):
+            cfg["scan_dirs"] = _normalize_scan_dirs(data["scan_dirs"])
         if isinstance(data.get("monitor_names"), dict):
             cfg["monitor_names"] = {
                 str(a): str(b).strip() for a, b in data["monitor_names"].items()
@@ -1504,7 +1643,10 @@ class Engine:
         if not save_config(cfg):
             return False
         # 写盘成功才替换：worker / state 读到的是完整的一版
+        dirs_changed = cfg.get("scan_dirs") != self.cfg.get("scan_dirs")
         self.cfg = cfg
+        if dirs_changed:
+            self._apps_ts = 0.0        # 扫描目录变了，下次取列表重新扫
         # 保存后立刻重排一次现存窗口，并清掉提权/去抖/不可最大化缓存
         self.unmovable_exes.clear()
         self.recent.clear()
@@ -1512,6 +1654,45 @@ class Engine:
         self._no_max.clear()
         self.q.put(("__sweep__", 0, 0.0))
         return True
+
+    def update_scan_dirs(self, data):
+        """设置页「添加程序 / 添加文件夹」：把路径记进 scan_dirs 并立即重扫。
+
+        action=add/remove，path=exe 文件或文件夹。返回 {ok, scan_dirs, apps} 或 {ok:False, error}。
+        """
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "参数错误"}
+        action = str(data.get("action") or "").strip().lower()
+        raw = str(data.get("path") or "").strip().strip('"')
+        if not raw:
+            return {"ok": False, "error": "路径为空"}
+        path = os.path.abspath(os.path.expandvars(raw))
+        if action == "add":
+            if not os.path.exists(path):
+                return {"ok": False, "error": "路径不存在：" + path}
+            if not os.path.isdir(path) and not path.lower().endswith(".exe"):
+                return {"ok": False, "error": "只支持 exe 文件或文件夹"}
+        elif action != "remove":
+            return {"ok": False, "error": "未知操作"}
+        dirs = list(self.cfg.get("scan_dirs") or [])
+        key = os.path.normcase(path.rstrip("\\/"))
+        if action == "add":
+            if any(os.path.normcase(x.rstrip("\\/")) == key for x in dirs):
+                return {"ok": False, "error": "这个路径已经在列表里"}
+            dirs.append(path)
+        else:
+            remain = [x for x in dirs if os.path.normcase(x.rstrip("\\/")) != key]
+            if len(remain) == len(dirs):
+                return {"ok": False, "error": "列表里没有这个路径"}
+            dirs = remain
+        cfg = copy.deepcopy(self.cfg)
+        cfg["scan_dirs"] = _normalize_scan_dirs(dirs)
+        if not save_config(cfg):
+            return {"ok": False, "error": "写入配置失败"}
+        self.cfg = cfg
+        self._apps_ts = 0.0
+        log(f"自定义扫描目录已更新：{len(cfg['scan_dirs'])} 项")
+        return {"ok": True, "scan_dirs": cfg["scan_dirs"], "apps": self.apps(force=True)}
 
     # ---------------- 配置导出 / 导入（给设置页用）
 
@@ -1535,6 +1716,7 @@ class Engine:
         if not save_config(cfg):
             raise RuntimeError("写入配置失败，已保留原配置")
         self.cfg = cfg
+        self._apps_ts = 0.0          # 导入可能带了新的 scan_dirs
         self.unmovable_exes.clear()
         self.recent.clear()
         self._missing_mon.clear()
@@ -1556,6 +1738,7 @@ class App:
             restart_admin=lambda: self.restart_as_admin(from_http=True),
             export_config=self.engine.export_config,
             import_config=self.engine.import_config,
+            update_scan_dirs=self.engine.update_scan_dirs,
         )
         self.tray = winapi.Tray("AutoPlace 运行中", self.on_command)
         self.hook = winapi.ShowHook(self.engine.on_show)
@@ -1748,6 +1931,32 @@ class App:
         except OSError:
             pass
 
+    def maybe_first_run_guide(self):
+        """首次启动引导：没配置过任何规则时提示一次并直接打开设置页。
+
+        默认 default_target=none，新用户什么都不配就看不到任何效果，容易以为坏了。
+        老用户（已有规则）只补写标记，不打扰。
+        """
+        if os.path.exists(GUIDE_FLAG):
+            return
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(GUIDE_FLAG, "w", encoding="utf-8") as f:
+                f.write(str(int(time.time())))
+        except OSError:
+            return
+        if self.engine.cfg.get("rules"):
+            return
+        try:
+            self.tray.notify(
+                "AutoPlace 已启动：先配置一个程序吧",
+                "默认所有窗口都保持原位。已打开设置页：右栏选程序 → 选屏幕（可选全屏）→ 点「保存并应用」。")
+        except Exception:
+            pass
+        t = threading.Timer(1.2, self.open_settings)
+        t.daemon = True
+        t.start()
+
     # ---------------- 打开日志
 
     def open_logs(self):
@@ -1926,6 +2135,7 @@ class App:
             self.start_keepalive()
         self.refresh_tip()
         self.maybe_admin_tip()
+        self.maybe_first_run_guide()
         log("AutoPlace 已启动")
         self.tray.run()
 
@@ -2111,12 +2321,10 @@ def main():
         ok = remove_task()
         log("计划任务：" + ("已删除" if ok else "删除失败"))
         sys.exit(0 if ok else 1)
-    if "--install" in sys.argv:
-        log("开机自启：" + ("已写入" if set_autostart(True) else "失败"))
-        return
-    if "--uninstall" in sys.argv:
-        log("开机自启：" + ("已移除" if set_autostart(False) else "失败"))
-        return
+    if "--install-autostart" in sys.argv or "--install" in sys.argv:
+        sys.exit(_autostart_cli(True))
+    if "--uninstall-autostart" in sys.argv or "--uninstall" in sys.argv:
+        sys.exit(_autostart_cli(False))
 
     winapi.enable_dpi_awareness()
     _install_crash_hook()

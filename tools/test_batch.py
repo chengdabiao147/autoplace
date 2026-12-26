@@ -170,10 +170,48 @@ def pick(before, wanted_exe, uwp):
     return fresh[0]
 
 
+EXPECT_LABEL = {"primary": "主屏", "secondary": "副屏", "keep": "原位"}
+
+
+def _center(rect):
+    return ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0)
+
+
+def monitor_at_point(monitors, x, y):
+    """点 (x, y) 落在哪块屏（按 rcMonitor 全屏矩形判定）。"""
+    for m in monitors:
+        r = m.get("rect") or (0, 0, 0, 0)
+        if r[0] <= x < r[2] and r[1] <= y < r[3]:
+            return m["index"]
+    return -1
+
+
+def keep_verdict(rect0, rect, mon, monitors):
+    """expect=keep（不干预）判定：与刚出现时同屏、同位置同尺寸（容差 8px）。"""
+    if not rect0 or rect0[2] <= rect0[0] or rect0[3] <= rect0[1]:
+        return False, "初始窗口尺寸无效，无法判定原位"
+    if not rect:
+        return False, "窗口已消失"
+    cx0, cy0 = _center(rect0)
+    cx, cy = _center(rect)
+    mon0 = monitor_at_point(monitors, cx0, cy0)
+    dx = max(abs(cx - cx0), abs(cy - cy0))
+    dw = max(abs((rect[2] - rect[0]) - (rect0[2] - rect0[0])),
+             abs((rect[3] - rect[1]) - (rect0[3] - rect0[1])))
+    if mon0 == mon and dx <= 8 and dw <= 8:
+        return True, "保持原位"
+    where0 = "主屏" if (0 <= mon0 < len(monitors) and monitors[mon0]["primary"]) else "副屏"
+    where1 = "主屏" if monitors[mon]["primary"] else "副屏"
+    if mon0 != mon:
+        return False, "被移到%s（初在%s）" % (where1, where0)
+    return False, "原位被改动（偏移 %dpx / 尺寸差 %dpx）" % (dx, dw)
+
+
 def run_case(case, monitors, beside, default_target, wait_cap, keep):
     name, spec, expect, source, max_wait, note = case
     wanted_exe = "" if is_uwp(spec) else Path(spec).name
     uwp = is_uwp(spec)
+    expect_keep = expect.lower() in ("keep", "none")
 
     # 已在运行的同名窗口先关掉，避免「启动只激活旧窗口」测不出新实例
     for w in winapi.list_windows():
@@ -203,9 +241,18 @@ def run_case(case, monitors, beside, default_target, wait_cap, keep):
                     detail="%.0fs 内未出现可见顶层窗口" % limit,
                     log=log_since(off).strip())
 
-    if user32.IsIconic(target["hwnd"]):
-        user32.ShowWindow(target["hwnd"], SW_RESTORE)
-        time.sleep(1.0)
+    if expect_keep:
+        # 原位用例：最小化的窗口「看不见原位置」，直接判无法判定
+        if user32.IsIconic(target["hwnd"]):
+            return dict(name=name, ok=False, verdict="启动即最小化，无法判定原位",
+                        wait=round(time.time() - t0, 1), note=note,
+                        exe=target["exe"], log=log_since(off).strip())
+        rect0 = winapi.window_rect(target["hwnd"])
+    else:
+        rect0 = None
+        if user32.IsIconic(target["hwnd"]):
+            user32.ShowWindow(target["hwnd"], SW_RESTORE)
+            time.sleep(1.0)
 
     # 留出 AutoPlace 两次 recheck（300ms / 900ms）与跨 DPI 二次设尺寸的时间
     time.sleep(4.0)
@@ -225,9 +272,12 @@ def run_case(case, monitors, beside, default_target, wait_cap, keep):
                     exe=target["exe"], log=log_since(off).strip())
 
     m = monitors[mon]
-    ok = (mon == beside)
-    on_primary = "主屏" if m["primary"] else "副屏"
-    verdict = "落在" + on_primary
+    if expect_keep:
+        ok, verdict = keep_verdict(rect0, rect, mon, monitors)
+    else:
+        ok = (mon == beside)
+        on_primary = "主屏" if m["primary"] else "副屏"
+        verdict = "落在" + on_primary
     # 引擎的失败日志可能比窗口稳定晚几百毫秒才落盘，读早了会漏
     time.sleep(1.2)
     seg = log_tail(3000)
@@ -235,7 +285,7 @@ def run_case(case, monitors, beside, default_target, wait_cap, keep):
     if target["exe"] and ("无法移动 %s" % target["exe"].lower()) in seg.lower():
         warn = True
         verdict += "；但引擎报过移动失败（位置可能是它自带的）"
-    elif ok and source == "rule" and bool(m["primary"]) == (default_target == "primary"):
+    elif ok and not expect_keep and source == "rule" and bool(m["primary"]) == (default_target == "primary"):
         verdict += "（规则与兜底同向，未证伪）"
 
     row = dict(
@@ -243,7 +293,7 @@ def run_case(case, monitors, beside, default_target, wait_cap, keep):
         wait=round(time.time() - t0, 1), found_at=round(found_at, 1),
         exe=target["exe"], title=target["title"][:40], pid=target["pid"],
         rect=rect, monitor=mon,
-        expect="主屏" if expect == "primary" else "副屏",
+        expect=EXPECT_LABEL.get(expect.lower(), expect),
         stable=stable, note=note, log=seg.strip(),
     )
 
@@ -253,6 +303,8 @@ def run_case(case, monitors, beside, default_target, wait_cap, keep):
 
 
 def beside_index(monitors, name):
+    if name.lower() in ("keep", "none"):
+        return -1
     for m in monitors:
         if (name == "primary") == bool(m["primary"]):
             return m["index"]
