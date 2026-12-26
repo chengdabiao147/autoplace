@@ -723,6 +723,13 @@ function renderRuleEditor() {
         </select>
       </div>
       <div class="row">
+        <label class="fl" style="width:64px">全屏时</label>
+        <select data-f="fullscreen" title="窗口处于独占/无边框全屏时是否也移动（默认不动，避免黑闪）">
+          <option value="skip"${r.fullscreen !== "move" ? " selected" : ""}>不移动（默认）</option>
+          <option value="move"${r.fullscreen === "move" ? " selected" : ""}>允许移动</option>
+        </select>
+      </div>
+      <div class="row">
         <label class="fl" style="width:64px">标题包含</label>
         <input type="text" data-f="title" value="${esc(r.title || "")}" placeholder="留空 = 不限制">
       </div>
@@ -1132,6 +1139,8 @@ document.getElementById("ruleModalBody").addEventListener("change", (e) => {
     if (sel.value === "default") delete r.target; else r.target = sel.value;
   } else if (f === "maximize") {
     if (sel.value === "yes") r.maximize = true; else delete r.maximize;
+  } else if (f === "fullscreen") {
+    if (sel.value === "move") r.fullscreen = "move"; else delete r.fullscreen;
   }
 });
 document.getElementById("ruleModalBody").addEventListener("click", (e) => {

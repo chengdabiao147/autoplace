@@ -299,6 +299,13 @@ def _clean_rule(d):
             r.pop("target", None)
         else:
             r["target"] = t
+    if "fullscreen" in r:
+        fs = r.get("fullscreen")
+        fs = fs.strip().lower() if isinstance(fs, str) else ""
+        if fs in ("skip", "move"):
+            r["fullscreen"] = fs
+        else:
+            r.pop("fullscreen", None)
     return r
 
 
@@ -1370,6 +1377,12 @@ class Engine:
                                   count=(attempt == 0 and not from_sweep))
 
             if target in (None, "", "none"):
+                return
+
+            # 全屏窗口（独占/无边框全屏、F11、全屏视频）默认不动：
+            # 挪屏可能导致黑闪、退出全屏或重设分辨率。规则显式 fullscreen:"move" 才移动。
+            if str(rule.get("fullscreen") or "skip").strip().lower() != "move" \
+                    and winapi.is_fullscreen(hwnd):
                 return
 
             # 去抖只为压住事件风暴（拖窗口、切标签会连发事件），

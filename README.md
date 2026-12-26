@@ -24,7 +24,8 @@ Windows 10/11 · 纯 Python 标准库 · 零第三方依赖 · MIT
 - **支持 UWP / 商店应用**：按窗口 AUMID 匹配，计算器、系统设置这类也能指定屏幕
 - **认得出壳进程**：WeGame 的窗口其实属于 `browser.exe`，百度网盘属于 `BaiduNetdiskUnite.exe`。按父进程链回溯，配启动器的名字也能命中
 - **「没配规则的程序」一目了然**：设置页右栏「未配置程序」列出扫描结果和最近打开却没命中规则的真实窗口进程；选好目标屏，保存后自动进入左栏（不会先把未配置项混进配置列）
-- **自动最大化**：可让目标窗口直接铺满目标屏
+- **自动最大化**：可让目标窗口直接铺满目标屏；归位经 `SetWindowPlacement` 完成，不抢当前前台焦点
+- **全屏窗口默认不打扰**：无边框 / 独占全屏窗口、全屏模拟器与全屏视频默认原样不动（避免退出全屏、黑闪）；规则里设 `fullscreen: "move"` 才移动
 - **扫描本机应用**：八个来源合并（运行中 / 手动添加 / 开始菜单 / 桌面快捷方式 / 卸载注册表 / Program Files 浅层 / 其他磁盘浅层 / 系统「所有应用」列表），结果缓存 30 秒，界面里下拉选屏幕即可
 - **手动补充扫描**：列表里找不到的程序，点「添加程序…」填 exe 路径或「添加文件夹…」把整个目录（含子目录里的绿色软件）加进扫描范围，路径记在 `scan_dirs` 里，设置页以标签展示、可随时移除
 - **列表去噪**：来自系统「所有应用」的系统组件与商店应用（约六成扫描项）默认收起，只列桌面软件；需要时勾选「显示系统/商店应用」，状态记在浏览器本地
@@ -210,6 +211,7 @@ python tools/build_exe.py --zip     # 产物：dist/AutoPlace/AutoPlace.exe 与 
 | `rules[].cmdline` | 可选，进程命令行包含这段文字才命中（用于区分同一 exe 的不同 profile / 启动参数） |
 | `rules[].path` | 可选，exe 完整路径包含这段文字才命中 |
 | `rules[].small_window` | 可选，`true`/`false` 显式覆盖小窗自动判定 |
+| `rules[].fullscreen` | 可选，`skip`（默认）/ `move`：窗口为无边框全屏（无标题栏且外框贴合所在显示器 `rcMonitor`，容差 4px）时是否跳过。默认跳过，不移动也不记失败 |
 | `rules` 写成数组 | 同一 exe 多条规则，**按顺序**取第一条条件命中的；不写条件的当通配，一般放最后兜底。设置页「编辑」可直接增删、改条件、调顺序 |
 | `uwp:<AUMID>` | UWP / 商店应用的规则键。**不用手抄**：设置页里这些应用会以 `UWP ·` 标记直接列出，下拉选屏幕即可 |
 | `ignore_exe` | 永不处理这些进程的窗口 |
@@ -369,6 +371,8 @@ AutoPlace pins each program's windows to a chosen monitor on multi-monitor Windo
 - **Dual-process keepalive**: a standby process takes over in place within ~15 s if the active one dies; tray **Quit** writes `disabled.flag` so standby does not resurrect it.
 - **Elevation guidance**: one-time tray notice on first non-elevated start; when an elevated window cannot be moved, the settings page shows a banner with a one-click **Restart as administrator**.
 - **First-run guide**: on first launch with no rules configured, a tray notice appears and the settings page opens automatically with a 3-step banner (pick a program on the right → pick screen / 全屏 → Save & apply). Existing configurations with rules are left alone.
+- **No focus stealing**: relocating and maximizing windows goes through `SetWindowPlacement` without activating them; background placement leaves the current foreground window untouched.
+- **Fullscreen windows left alone**: borderless/exclusive fullscreen windows, fullscreen emulators and fullscreen video are skipped by default (no forced fullscreen exit or black flash); set `fullscreen: "move"` in a rule to move them anyway.
 - **One-command autostart**: `AutoPlace.exe --install-autostart` (self-elevates via UAC when needed, then registers a highest-privilege logon scheduled task); remove with `AutoPlace.exe --uninstall-autostart`. Same for the source build: `python autoplace.py --install-autostart`.
 - **Config import / export**: export the active config as JSON from the settings header; importing validates the whole file, replaces the config, and keeps the previous one as `config.json.bak`.
 - **Prebuilt exe**: `AutoPlace-v<version>-win64.zip` on Releases (PyInstaller onedir), no Python required.
@@ -429,6 +433,7 @@ Or double-click `start.bat`. On first run nothing is moved: `default_target` sta
 - `recheck_ms`: two check timestamps (ms, ascending) applied only after a window was actually moved.
 - `small_window_ratio` / `small_window_size`: small-window thresholds; rules may override with `small_window: true/false`.
 - `scan_dirs`: custom scan paths added from the settings page (exe files and/or folders); listed as removable chips there.
+- `rules[].fullscreen`: `skip` (default) / `move` — skip windows that have no title bar and fill their monitor's `rcMonitor` within 4 px; `move` moves them instead.
 - After hand-editing, use tray **Reload config** (重新载入配置); no restart needed. Save & apply works too.
 
 ### Keepalive & data files

@@ -637,5 +637,33 @@ class BatchExpectTest(unittest.TestCase):
         self.assertIn("无法判定原位", v)
 
 
+class FullscreenGuardTest(unittest.TestCase):
+    """全屏窗口保护：默认跳过（规则 fullscreen:"move" 才移动）。"""
+
+    def test_clean_rule_fullscreen_values(self):
+        r = autoplace._clean_rule({"Target": "secondary", "FullScreen": " MOVE "})
+        self.assertEqual(r["fullscreen"], "move")
+        self.assertEqual(r["target"], "secondary")
+        self.assertEqual(autoplace._clean_rule({"fullscreen": "skip"})["fullscreen"], "skip")
+        self.assertNotIn("fullscreen", autoplace._clean_rule({"fullscreen": "bogus"}))
+        self.assertNotIn("fullscreen", autoplace._clean_rule({"fullscreen": 1}))
+
+    def test_fullscreen_rect(self):
+        w = autoplace.winapi
+        mon = (401, 1440, 2081, 2490)
+        popup = 0x80000000
+        # 无边框 popup 恰好铺满整屏 → 全屏
+        self.assertTrue(w._is_fullscreen_rect(mon, mon, popup))
+        # 带标题栏的最大化窗口（同尺寸）→ 不算全屏
+        self.assertFalse(w._is_fullscreen_rect(mon, mon, popup | w.WS_CAPTION))
+        # 普通窗口大小的 popup → 不算
+        self.assertFalse(w._is_fullscreen_rect((401, 1440, 2081, 2430), mon, popup))
+        # 容差 4px 内算全屏，超出不算
+        self.assertTrue(w._is_fullscreen_rect((403, 1440, 2081, 2490), mon, popup))
+        self.assertFalse(w._is_fullscreen_rect((411, 1440, 2081, 2490), mon, popup))
+        # 跨屏错位（副屏窗口铺主屏尺寸）不算
+        self.assertFalse(w._is_fullscreen_rect((0, 0, 1680, 1050), mon, popup))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

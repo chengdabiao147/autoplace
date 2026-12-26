@@ -1,5 +1,27 @@
 # 变更说明
 
+## 未发布 · 窗口不打扰：全屏窗口默认保护、最大化归位不抢焦点
+
+### 1. 全屏窗口默认保护（规则字段 `fullscreen`）
+
+- `winapi.py` 新增 `is_fullscreen(hwnd)`：窗口不带标题栏（`GWL_STYLE` 无 `WS_CAPTION`）且外框与所在显示器 `rcMonitor` 四边偏差 ≤ 4px 判为全屏；普通最大化窗口（带标题栏、只铺工作区）不会误判。只读查询，不移动窗口。
+- 规则新增可选字段 `fullscreen`：`skip`（默认）/ `move`。`_clean_rule` 统一小写、只保留这两个值，其它类型或取值丢弃。
+- `Engine._apply` 在 `target` 解析之后、去抖之前判断：窗口为全屏且规则未显式设 `fullscreen: "move"` 时直接跳过——不移动、不记失败、不进去抖与纠偏队列；每 60 秒巡检走同一入口同样生效。
+- 设置页多规则编辑弹层每条规则新增「全屏时」下拉：不移动（默认）/ 允许移动。
+- 影响范围：独占全屏游戏、无边框全屏游戏、全屏模拟器、浏览器 F11 全屏视频等不再被挪走（避免退出全屏、黑闪、掉回窗口模式）；确实想把无边框全屏窗口挪到副屏的，把该规则 `fullscreen` 设为 `"move"`。
+
+### 2. 最大化 / 已最大化窗口归位不再抢前台焦点
+
+- `winapi.py` 新增 `WINDOWPLACEMENT` 结构及 `GetWindowPlacement` / `SetWindowPlacement` / `GetForegroundWindow` 声明。
+- 新增 `_place_noactivate()`：把 `rcNormalPosition` 设为目标工作区，`showCmd` 按需设 `SW_SHOWMAXIMIZED` / `SW_SHOWNORMAL`，经 `SetWindowPlacement` 落位，不再调用 `ShowWindow(SW_RESTORE / SW_MAXIMIZE)`。
+- `move_to_workarea()`：已最大化窗口直接走 `_place_noactivate`；普通窗口先 `SetWindowPos(SWP_NOACTIVATE)`，需要最大化时同样走 `_place_noactivate`；仅在该调用失败时才退回 `ShowWindow(SW_MAXIMIZE)`。若系统仍顺带改了前台，移动后把前台还给原 `GetForegroundWindow()`。
+- 最小化窗口的恢复仍用 `ShowWindow(SW_RESTORE)`，本轮未改。
+
+### 3. 测试
+
+- `tools/test_logic.py` 新增 `FullscreenGuardTest` 2 项（`_clean_rule` 的 `fullscreen` 归一化、`_is_fullscreen_rect` 判定），共 50 项全过。
+- 副屏真实窗口实测：已最大化归位、普通→最大化、普通不最大化、全屏默认跳过、全屏显式 `move` 五种场景落位正确且前台焦点保持不变。
+
 ## v1.3.0（2026-12-26）· 五项体验补强：手动补充扫描、列表去噪、多规则可视化、永久记忆与最近事件
 
 ### 1. 手动添加程序 / 自定义扫描目录

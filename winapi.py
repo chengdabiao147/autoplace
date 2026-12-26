@@ -912,6 +912,37 @@ def move_to_workarea(hwnd, work, maximize=True):
         return _record_move(hwnd, False)
 
 
+def _is_fullscreen_rect(rect, mon_rect, style, tol=4):
+    """纯判定：无标题栏（非 WS_CAPTION）且外框贴满所在显示器整屏。"""
+    if int(style) & WS_CAPTION:
+        return False
+    return all(abs(int(rect[i]) - int(mon_rect[i])) <= tol for i in range(4))
+
+
+def is_fullscreen(hwnd, tol=4):
+    """窗口是否处于独占/无边框全屏：无标题栏且外框铺满所在显示器整屏。
+
+    普通最大化窗口带 WS_CAPTION 且只铺到工作区（任务栏之上），不会误判；
+    全屏游戏、F11 浏览器、全屏视频会命中。只读检查，不改动窗口。
+    """
+    try:
+        r = window_rect(hwnd)
+        if not r:
+            return False
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        hmon = user32.MonitorFromWindow(hwnd, 2)   # MONITOR_DEFAULTTONEAREST
+        if not hmon:
+            return False
+        mi = MONITORINFOEXW()
+        mi.cbSize = sizeof(MONITORINFOEXW)
+        if not user32.GetMonitorInfoW(hmon, byref(mi)):
+            return False
+        m = (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom)
+        return _is_fullscreen_rect(r, m, style, tol)
+    except Exception:
+        return False
+
+
 def move_keep_size(hwnd, work):
     """只把窗口挪到 work 区域中央，保持原尺寸不变。
 
