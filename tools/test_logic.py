@@ -27,10 +27,10 @@ def mon(index, device, primary, rect):
     }
 
 
-# 主屏在上、副屏在下且右缩进 401px（与实机布局一致）
+# 通用双屏布局：主屏在上、副屏在下且向右缩进 160px（非任何实机参数）
 MONS = [
-    mon(0, r"\\.\DISPLAY1", True, (0, 0, 2560, 1440)),
-    mon(1, r"\\.\DISPLAY2", False, (401, 1440, 2081, 2490)),
+    mon(0, r"\\.\DISPLAY1", True, (0, 0, 1920, 1080)),
+    mon(1, r"\\.\DISPLAY2", False, (160, 1080, 1526, 1848)),
 ]
 
 
@@ -606,9 +606,9 @@ class BatchExpectTest(unittest.TestCase):
     def test_monitor_at_point(self):
         tb = self.tb
         self.assertEqual(tb.monitor_at_point(MONS, 100, 100), 0)
-        self.assertEqual(tb.monitor_at_point(MONS, 500, 1500), 1)
-        # 副屏从 x=401 右缩进起，左下角空隙不属于任何屏
-        self.assertEqual(tb.monitor_at_point(MONS, 390, 1500), -1)
+        self.assertEqual(tb.monitor_at_point(MONS, 500, 1200), 1)
+        # 副屏从 x=160 右缩进起，左下角空隙不属于任何屏
+        self.assertEqual(tb.monitor_at_point(MONS, 100, 1200), -1)
 
     def test_beside_index(self):
         self.assertEqual(self.tb.beside_index(MONS, "keep"), -1)
@@ -650,19 +650,19 @@ class FullscreenGuardTest(unittest.TestCase):
 
     def test_fullscreen_rect(self):
         w = autoplace.winapi
-        mon = (401, 1440, 2081, 2490)
+        mon = (160, 1080, 1526, 1848)
         popup = 0x80000000
         # 无边框 popup 恰好铺满整屏 → 全屏
         self.assertTrue(w._is_fullscreen_rect(mon, mon, popup))
         # 带标题栏的最大化窗口（同尺寸）→ 不算全屏
         self.assertFalse(w._is_fullscreen_rect(mon, mon, popup | w.WS_CAPTION))
         # 普通窗口大小的 popup → 不算
-        self.assertFalse(w._is_fullscreen_rect((401, 1440, 2081, 2430), mon, popup))
+        self.assertFalse(w._is_fullscreen_rect((160, 1080, 1526, 1800), mon, popup))
         # 容差 4px 内算全屏，超出不算
-        self.assertTrue(w._is_fullscreen_rect((403, 1440, 2081, 2490), mon, popup))
-        self.assertFalse(w._is_fullscreen_rect((411, 1440, 2081, 2490), mon, popup))
+        self.assertTrue(w._is_fullscreen_rect((163, 1080, 1526, 1848), mon, popup))
+        self.assertFalse(w._is_fullscreen_rect((172, 1080, 1526, 1848), mon, popup))
         # 跨屏错位（副屏窗口铺主屏尺寸）不算
-        self.assertFalse(w._is_fullscreen_rect((0, 0, 1680, 1050), mon, popup))
+        self.assertFalse(w._is_fullscreen_rect((0, 0, 1920, 1080), mon, popup))
 
 
 class V14FeatureTest(unittest.TestCase):
