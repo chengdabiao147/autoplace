@@ -3241,6 +3241,12 @@ def run_standby():
     """
     if not acquire_standby():
         return 0
+    try:
+        data = _read_config_file(CONFIG_FILE)
+        if isinstance(data, dict):
+            i18n.set_language(data.get("language"))
+    except Exception:
+        pass
     event("值守进程启动 pid=%d" % os.getpid())
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
