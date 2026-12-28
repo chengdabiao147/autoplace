@@ -1,0 +1,14 @@
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+extend-exclude = ["build", "dist", "docs"]
+
+[tool.ruff.lint]
+select = ["F", "E4", "E7", "E9", "W", "I"]
+ignore = ["E741", "E402"]
+
+[tool.pyright]
+pythonVersion = "3.9"
+typeCheckingMode = "basic"
+include = ["autoplace.py", "scanner.py", "webui.py", "webview2.py", "winapi.py"]
+exclude = ["build", "dist", "tools", "docs"]

@@ -14,9 +14,19 @@ import hashlib
 import os
 import threading
 import time
-from ctypes import (WINFUNCTYPE, POINTER, Structure, Union, byref, sizeof,
-                    c_void_p, c_int, c_uint, c_long, c_ulong, c_wchar, c_wchar_p)
-from ctypes import wintypes
+from ctypes import (
+    POINTER,
+    WINFUNCTYPE,
+    Structure,
+    byref,
+    c_int,
+    c_long,
+    c_void_p,
+    c_wchar,
+    c_wchar_p,
+    sizeof,
+    wintypes,
+)
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1236,7 +1246,10 @@ def make_solid_icon(color=(70, 120, 220), size=32):
         bits = c_void_p()
         hbm = gdi32.CreateDIBSection(hdc, byref(bmi), DIB_RGB_COLORS, byref(bits), None, 0)
         r, g, b = color
-        buf = (ctypes.c_ubyte * (size * size * 4)).from_address(bits.value)
+        bits_addr = bits.value
+        if not bits_addr:
+            return None
+        buf = (ctypes.c_ubyte * (size * size * 4)).from_address(bits_addr)
         for y in range(size):
             for x in range(size):
                 i = (y * size + x) * 4

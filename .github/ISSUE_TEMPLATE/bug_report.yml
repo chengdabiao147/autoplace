@@ -1,0 +1,69 @@
+name: Bug 报告
+description: 某程序没有被放到指定屏幕、窗口乱跳或界面异常
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前先看 [使用手册](https://github.com/chengdabiao147/autoplace/blob/main/docs/使用手册.md) 的「常见问题」。
+        **贴日志前先删掉里面的路径、窗口标题等个人信息。**
+  - type: input
+    id: version
+    attributes:
+      label: AutoPlace 版本
+      placeholder: 例如 v1.5.0（托盘右键或设置页标题栏可见）
+    validations:
+      required: true
+  - type: dropdown
+    id: package
+    attributes:
+      label: 使用方式
+      options:
+        - 打包版 AutoPlace.exe
+        - 源码版 python autoplace.py
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows 版本
+      placeholder: 例如 Windows 11 23H2 x64
+    validations:
+      required: true
+  - type: input
+    id: monitors
+    attributes:
+      label: 显示器数量与分辨率
+      placeholder: 例如 2 块：主屏 1920×1080 在上方，副屏 1600×900 在下方
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述
+      description: 哪个程序、配了什么规则、期望去哪块屏、实际去了哪
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 规则配置为 weixin.exe → 副屏
+        2. 启动微信
+        3. 窗口仍在主屏
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 诊断包或最近事件（已脱敏）
+      description: 设置页「导出诊断包」默认不含路径/程序名/标题；也可从 %LOCALAPPDATA%\AutoPlace\events.log 取最近事件
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 自查
+      options:
+        - label: 已确认没有以管理员身份运行的目标程序（提权窗口普通权限挪不动，设置页会有提示条）
+          required: false
+        - label: 已尝试设置页「规则诊断」查看未命中原因
+          required: false

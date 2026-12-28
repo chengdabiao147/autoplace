@@ -1,6 +1,32 @@
 # 变更说明
 
 
+## v1.5.0（2026-12-28）· 内置 WebView2 设置窗口、检查更新与工程治理
+
+### 内置 WebView2 设置窗口
+
+- **设置页改为程序内窗口**：基于系统 WebView2 Runtime（Win11 自带，Win10 装过 Edge 即有）用纯 ctypes 内嵌显示，不再依赖外部 Edge/Chrome 的 `--app` 窗口；窗口直接在副屏工作区铺满，标题栏与任务栏显示 AutoPlace 图标，可最小化/最大化/拖动，关掉再从托盘打开会重新创建，重复点「设置…」只置前已有窗口。
+- **自动回退**：检测不到 WebView2 Runtime、初始化超时或加载失败时，本次运行自动退回原来的系统浏览器方式打开设置页，并在 `events.log` 记一行原因；之后可用托盘「重新载入配置」等操作照常使用，不影响主功能。
+- **独立数据目录**：WebView2 用户数据放在 `%LOCALAPPDATA%\AutoPlace\webview2`，不碰系统 Edge 的配置；WebView2Loader.dll 随 exe 打包，源码版从项目根目录加载。
+
+### 检查更新
+
+- 启动约 6 秒后在后台查询 GitHub 最新 Release（结果缓存 24 小时，存 `%LOCALAPPDATA%\AutoPlace\update_check.json`），发现新版本时托盘气泡提示一次，同一版本不重复打扰。
+- 托盘菜单新增「检查更新」：立即绕过缓存查询；有新版本直接打开下载页，没有则提示已是最新。
+- 查询只拉取公开的 tag 名称与 Release 链接，不上传本机配置、路径或窗口信息。
+
+### 版本号与打包
+
+- 版本号只在 `autoplace.py` 的 `APP_VERSION` 一处维护：exe 文件版本资源由 `tools/build_exe.py` 按它自动注入，设置页与诊断包、更新检查、打包文件名都用同一来源。
+- 打包脚本补齐 `WebView2Loader.dll` 与版本资源模板，打包产物与源码分开维护的情况消除。
+
+### 工程治理与 CI
+
+- CI 新增 ruff 静态检查与 pyright 类型检查（配置统一放 `pyproject.toml`），单测、打包任务保留。
+- 新增按 `v*` 标签自动发布：校验 tag 与 `APP_VERSION` 一致 → 打包 exe zip → 生成源码 zip → 附上使用手册 docx → 创建 GitHub Release。
+- 新增 Issue 表单（Bug 报告 / 功能建议）、PR 模板、`SECURITY.md` 与 GitHub Actions 的 dependabot 月度更新。
+
+
 ## v1.4.0（2026-12-28）· 规则引擎增强、界面刷新与稳定化
 
 ### 界面与托盘

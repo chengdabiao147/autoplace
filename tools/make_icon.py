@@ -50,7 +50,8 @@ def draw_large(n=1024):
     """大尺寸稿：两台横版显示器，左空心、右实心高亮。"""
     img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
     k = n / 512.0
-    s = lambda v: round(v * k)
+    def s(v):
+        return round(v * k)
 
     if BACKDROP:
         if LIGHT:
@@ -92,7 +93,7 @@ def draw_large(n=1024):
 
 
 def draw_small(size):
-    """16/20 专用：只有两块矩形，任何细节都会糊。颜色特意提亮 —— 
+    """16/20 专用：只有两块矩形，任何细节都会糊。颜色特意提亮 ——
     16px 在深色任务栏上再叠深紫就看不出来了。"""
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)

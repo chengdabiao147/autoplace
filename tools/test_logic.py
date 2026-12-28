@@ -380,9 +380,9 @@ class ScannerSourcesTest(unittest.TestCase):
         self.assertIsNone(scanner.pick_best_main_exe("", ["a.exe"]))
 
     def test_other_drives_scan(self):
-        import scanner
         import tempfile
-        import os
+
+        import scanner
         tmp = tempfile.mkdtemp(prefix="ap_drv_", dir=str(ROOT))
         try:
             def mk(rel, name):
@@ -409,9 +409,10 @@ class ScannerSourcesTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_program_files_scan(self):
-        import scanner
-        import tempfile
         import os
+        import tempfile
+
+        import scanner
         tmp = tempfile.mkdtemp(prefix="ap_pf_", dir=str(ROOT))
         try:
             good = Path(tmp) / "MediaPlayer"
@@ -442,9 +443,9 @@ class ScannerSourcesTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_desktop_scan(self):
-        import scanner
         import tempfile
-        import os
+
+        import scanner
         tmp = tempfile.mkdtemp(prefix="ap_desk_", dir=str(ROOT))
         try:
             (Path(tmp) / "GreenTool.exe").write_bytes(b"MZ")
@@ -474,8 +475,9 @@ class CustomScanTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_custom_dirs_sources(self):
-        import scanner
         from pathlib import Path
+
+        import scanner
         root = Path(self.tmp)
         # 直接指定的 exe：原样收录
         direct = root / "direct.exe"
@@ -745,6 +747,49 @@ class V14FeatureTest(unittest.TestCase):
         self.assertEqual(rule["fullscreen"], "skip")
         self.assertEqual(cfg["config_version"], autoplace.CONFIG_VERSION)
         self.assertNotIn("layout", rule)
+
+
+class UpdateCheckTest(unittest.TestCase):
+    def test_version_tuple(self):
+        self.assertEqual(autoplace.version_tuple("v1.5.0"), (1, 5, 0))
+        self.assertEqual(autoplace.version_tuple("2.0.1-beta"), (2, 0, 1))
+
+    def test_is_newer_version(self):
+        self.assertTrue(autoplace.is_newer_version("1.6.0", "1.5.0"))
+        self.assertTrue(autoplace.is_newer_version("v1.5.1", "1.5.0"))
+        self.assertTrue(autoplace.is_newer_version("1.5", "1.4.9"))
+        self.assertFalse(autoplace.is_newer_version("1.5.0", "1.5.0"))
+        self.assertFalse(autoplace.is_newer_version("1.2.9", "1.5.0"))
+        self.assertFalse(autoplace.is_newer_version("", "1.5.0"))
+
+    def test_cache_reused_and_force_refreshes(self):
+        import json
+        import tempfile
+        from unittest import mock
+        old_file = autoplace.UPDATE_CACHE_FILE
+        with tempfile.TemporaryDirectory() as td:
+            autoplace.UPDATE_CACHE_FILE = str(Path(td) / "update_check.json")
+            try:
+                calls = []
+
+                def fake_fetch(timeout=6):
+                    calls.append(1)
+                    return {"latest": "9.9.9", "url": "https://example.invalid/r", "notes": ""}
+
+                with mock.patch.object(autoplace, "fetch_latest_release", fake_fetch):
+                    first = autoplace.check_update()
+                    self.assertEqual(first["latest"], "9.9.9")
+                    self.assertEqual(len(calls), 1)
+                    autoplace.mark_update_notified("9.9.9")
+                    cached = autoplace.check_update()          # 24h 内走缓存，不再请求
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(cached["notified"], "9.9.9")
+                    autoplace.check_update(force=True)         # force 重新请求
+                    self.assertEqual(len(calls), 2)
+                    with open(autoplace.UPDATE_CACHE_FILE, encoding="utf-8") as f:
+                        self.assertEqual(json.load(f)["latest"], "9.9.9")
+            finally:
+                autoplace.UPDATE_CACHE_FILE = old_file
 
 
 if __name__ == "__main__":

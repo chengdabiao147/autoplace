@@ -19,16 +19,19 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
+import webbrowser
 import winreg
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 
-import scanner            # noqa: E402
-import webui              # noqa: E402
-import winapi             # noqa: E402
+import scanner  # noqa: E402
+import webui  # noqa: E402
+import webview2  # noqa: E402
+import winapi  # noqa: E402
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 CONFIG_VERSION = 2
 IS_FROZEN = bool(getattr(sys, "frozen", False))   # PyInstaller 打包版
 
@@ -39,6 +42,7 @@ MUTEX_NAME = "Local\\AutoPlace_SingleInstance"
 MENU_SETTINGS = "设置…"
 MENU_RESET = "重新载入配置"
 MENU_LOGS = "查看日志"
+MENU_CHECK_UPDATE = "检查更新"
 MENU_TOGGLE = "启用自动定位"
 MENU_AUTOSTART = "开机自启"
 MENU_ADMIN = "以管理员身份重启"
@@ -65,6 +69,11 @@ EVENTS_LOG = os.path.join(DATA_DIR, "events.log")
 ADMIN_TIP_FLAG = os.path.join(DATA_DIR, "admin_tip.flag")  # 已提示过「普通权限无法移动提权窗口」
 GUIDE_FLAG = os.path.join(DATA_DIR, "guide.flag")          # 已做过首次启动引导（打开设置页 + 托盘气泡）
 CONFIG_HISTORY_FILE = os.path.join(DATA_DIR, "config.history.json")  # 最近几次配置快照，用于撤销
+UPDATE_CACHE_FILE = os.path.join(DATA_DIR, "update_check.json")  # 最近一次检查更新的结果
+GITHUB_REPO = "chengdabiao147/autoplace"
+RELEASE_LATEST_API = "https://api.github.com/repos/%s/releases/latest" % GITHUB_REPO
+RELEASE_LATEST_URL = "https://github.com/%s/releases/latest" % GITHUB_REPO
+UPDATE_CHECK_SEC = 24 * 3600   # 启动检查结果缓存 24 小时，避免频繁请求 GitHub API
 
 HEARTBEAT_SEC = 10
 GUARD_SEC = 15
@@ -178,6 +187,91 @@ def read_recent_events(limit=15, path=None, max_bytes=64 * 1024):
     if start > 0 and lines:
         lines = lines[1:]     # 第一行可能从半截开始
     return [ln for ln in lines if ln.strip()][-limit:]
+
+
+# ---------------------------------------------------------------- 版本与更新检查
+
+
+def version_tuple(v):
+    """把 "1.5.0" / "v1.5.0" 解析成可比较的整数元组。"""
+    out = []
+    for part in str(v or "").strip().lstrip("vV").split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        out.append(int(digits) if digits else 0)
+    return tuple(out)
+
+
+def is_newer_version(latest, current):
+    """latest 是否比 current 新（按数字段比较，缺的段补 0）。"""
+    a, b = version_tuple(latest), version_tuple(current)
+    n = max(len(a), len(b))
+    return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
+
+
+def fetch_latest_release(timeout=6):
+    """查询 GitHub 最新 Release，返回 latest/url/notes；失败抛异常。"""
+    req = urllib.request.Request(RELEASE_LATEST_API, headers={
+        "User-Agent": "AutoPlace/" + APP_VERSION,
+        "Accept": "application/vnd.github+json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    tag = str(data.get("tag_name") or "").strip().lstrip("vV")
+    return {
+        "latest": tag,
+        "url": str(data.get("html_url") or RELEASE_LATEST_URL),
+        "notes": str(data.get("body") or "")[:500],
+    }
+
+
+def check_update(force=False):
+    """检查最新版本；24 小时内复用缓存。返回 dict 或 None（无缓存且失败）。"""
+    cache = {}
+    try:
+        with open(UPDATE_CACHE_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            cache = raw
+    except (OSError, ValueError):
+        cache = {}
+    fresh = time.time() - float(cache.get("checked") or 0) < UPDATE_CHECK_SEC
+    if fresh and not force and cache.get("latest"):
+        return cache
+    try:
+        info = fetch_latest_release()
+    except Exception as e:
+        log("检查更新失败：%r" % (e,))
+        return cache if cache.get("latest") else None
+    same = cache.get("latest") == info["latest"]
+    new_cache = {
+        "checked": time.time(),
+        "latest": info["latest"],
+        "url": info["url"],
+        "notes": info["notes"],
+        "notified": cache.get("notified") if same else "",
+    }
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(UPDATE_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(new_cache, f, ensure_ascii=False)
+    except OSError:
+        pass
+    return new_cache
+
+
+def mark_update_notified(latest):
+    """记下已提示过的版本，避免每次启动都弹同一个更新气泡。"""
+    try:
+        with open(UPDATE_CACHE_FILE, "r", encoding="utf-8") as f:
+            cache = json.load(f)
+        if not isinstance(cache, dict):
+            return
+        cache["notified"] = latest
+        with open(UPDATE_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+    except (OSError, ValueError):
+        pass
+
 
 
 def _touch(path):
@@ -1157,6 +1251,7 @@ class Engine:
         self.delayed = []            # [(due_ts, hwnd, attempt)]
         self.recent = {}             # hwnd -> ts，去抖
         self.ignore_hwnds = set()    # 设置窗口等，不参与定位
+        self.hotkeys_active = 0      # 已注册的全局快捷键数量（状态接口读取）
         self.seen = set()            # (hwnd, pid) 处理过的窗口，仅用于巡检去重
         self.user_moved = set()      # (hwnd, pid) 用户亲手拖过/缩放过，绝不回拉
         self.user_moved_keys = {}    # "exe|title" -> 最后记录时间，重启后仍尊重用户意图
@@ -1375,12 +1470,12 @@ class Engine:
             live = winapi.proc_table(0.5)
             row = live.get(cur)
             if row:
-                ppid, exe = row
+                ppid = row[0]
             else:
                 h = self.proc_hist.get(cur)
                 if not h:
                     break
-                ppid, exe = h[1], h[2]
+                ppid = h[1]
             if not ppid or ppid == cur:
                 break
             parent = live.get(ppid)
@@ -1496,6 +1591,7 @@ class Engine:
                 hwnd, attempt, delay = self.q.get(timeout=0.1)
             except queue.Empty:
                 hwnd = None
+                attempt, delay = 0, 0
 
             now = time.time()
             # 进程历史采样：让父进程瞬退的启动器链也能回溯（每 2 秒最多一次）
@@ -2137,7 +2233,6 @@ class Engine:
         data.pop("autostart", None)
         cfg = _merge_config(_default_config(), data)
         cfg["autostart"] = bool(self.cfg.get("autostart", False))
-        old_cfg = self.cfg
         if not save_config(cfg):
             return {"ok": False, "error": "写入配置失败，原配置未动"}
         self.cfg_history.pop()
@@ -2163,7 +2258,7 @@ class Engine:
         if not _valid_target(target):
             return {"ok": False, "error": "目标屏无效"}
         rules = copy.deepcopy(self.cfg.get("rules") or {})
-        rule = {"target": target}
+        rule: dict = {"target": target}
         if data.get("maximize") is True:
             rule["maximize"] = True
         lay = str(data.get("layout") or "").strip().lower()
@@ -2224,11 +2319,11 @@ class Engine:
                     item["result"] = "在忽略名单 ignore_exe 中"
                     out.append(item)
                     continue
-                cmd_holder = {"v": None}
+                cmd_cache = [""]
                 def _cmd():
-                    if cmd_holder["v"] is None:
-                        cmd_holder["v"] = (winapi.process_cmdline(pid) or "").lower()
-                    return cmd_holder["v"]
+                    if not cmd_cache[0]:
+                        cmd_cache[0] = (winapi.process_cmdline(pid) or "").lower()
+                    return cmd_cache[0]
                 ident, cands, rule = self._resolve_window(hwnd, pid, exe, path, title.lower(), cls.lower(), _cmd)
                 item["ident"] = ident
                 item["rule_count"] = len(cands)
@@ -2326,6 +2421,7 @@ class App:
             undo_config=self.engine.undo_config,
             diagnostics=self.engine.diagnostics,
             adopt_orphan=self.engine.adopt_orphan,
+            version=APP_VERSION,
         )
         self.tray = winapi.Tray("AutoPlace 运行中", self.on_command)
         self.hook = winapi.ShowHook(self.engine.on_show)
@@ -2341,6 +2437,8 @@ class App:
         self._settings_hwnds = set()
         self._settings_lock = threading.Lock()
         self._settings_launching = False   # 正在启动设置页（连点只认一次，慢机也不双开）
+        self._settings_wv = None           # 内嵌 WebView2 设置窗口（webview2.SettingsWindow）
+        self._embedded_settings_failed = False   # 本次运行内嵌失败过，之后固定走浏览器
         self._hb_stop = threading.Event()
         self._tray_error = ""          # 非空时托盘图标显示异常橙色，并写明原因
         if not self.tray.icon_ok:
@@ -2426,6 +2524,7 @@ class App:
                 (MENU_RESET, None),
                 (MENU_CLEAR_MOVED, None),
                 (MENU_LOGS, None),
+                (MENU_CHECK_UPDATE, None),
                 ("-", None),
                 (MENU_FG_PRIMARY + "  (Ctrl+Alt+1)", None),
                 (MENU_FG_SECONDARY + "  (Ctrl+Alt+2)", None),
@@ -2557,6 +2656,8 @@ class App:
             log("撤销配置：" + ("成功" if res.get("ok") else str(res.get("error"))))
         elif label == MENU_LOGS:
             self.open_logs()
+        elif label == MENU_CHECK_UPDATE:
+            self._check_update_manual()
         elif label == MENU_TOGGLE:
             cfg = dict(self.engine.cfg)
             cfg["enabled"] = not cfg.get("enabled", True)
@@ -2701,7 +2802,15 @@ class App:
             self._open_settings_locked()
 
     def _open_settings_locked(self):
-        # 已有设置页窗口则直接复用：点 100 次也只保留一个窗口，不重复 Popen
+        # 已有内嵌 WebView2 设置窗口：还原置前即可，点 100 次也只保留一个窗口
+        wv = self._settings_wv
+        if wv is not None:
+            if wv.alive:
+                wv.show()
+                return
+            self._settings_wv = None
+
+        # 之前用浏览器开过的设置页窗口还在：继续复用
         wins = winapi.list_windows()
         self._settings_hwnds &= {int(x["hwnd"]) for x in wins}
         mons = self.engine.get_monitors(force=True)
@@ -2740,6 +2849,65 @@ class App:
             return
 
         url = self.server.url + "?token=" + self.server.token
+        if self._start_embedded_settings(url, mon):
+            return
+        self._open_settings_browser(url, mon)
+
+    def _start_embedded_settings(self, url, mon):
+        """优先用内嵌 WebView2 打开设置页；不可用时返回 False 走浏览器。"""
+        if self._embedded_settings_failed or not webview2.available():
+            return False
+        work = mon["work"] if mon else None
+        try:
+            wv = webview2.SettingsWindow(
+                url, work=work,
+                user_data_dir=os.path.join(DATA_DIR, "webview2"),
+                icon_path=os.path.join(BASE, "icon.ico"),
+                on_created=self._on_embedded_created,
+                on_error=lambda reason: self._on_embedded_error(reason, mon),
+                on_closed=self._on_embedded_closed)
+            self._settings_wv = wv
+            wv.start()
+        except Exception as e:
+            self._settings_wv = None
+            log(f"内嵌设置窗口启动失败：{e!r}")
+            return False
+        return True
+
+    def _on_embedded_created(self, hwnd):
+        # 自己的设置窗口不能被规则引擎当成普通窗口挪走
+        self.engine.ignore_hwnds.add(hwnd)
+        self._settings_hwnds.add(hwnd)
+
+    def _on_embedded_closed(self, hwnd):
+        wv = self._settings_wv
+        if wv is not None and wv.hwnd == hwnd:
+            self._settings_wv = None
+        self.engine.ignore_hwnds.discard(hwnd)
+        self._settings_hwnds.discard(hwnd)
+
+    def _on_embedded_error(self, reason, mon):
+        # 内嵌失败（缺运行库/初始化超时等）→ 本次运行退回家浏览器方式
+        log(f"内嵌 WebView2 不可用，改用浏览器打开设置页：{reason}")
+        self._embedded_settings_failed = True
+
+        def fallback():
+            with self._settings_lock:
+                if self._settings_wv is not None and self._settings_wv.alive:
+                    return
+                try:
+                    self.server.start()
+                except Exception:
+                    return
+                self._open_settings_browser(
+                    self.server.url + "?token=" + self.server.token, mon)
+
+        threading.Thread(target=fallback, daemon=True).start()
+
+    def _open_settings_browser(self, url, mon):
+        """旧方式：用系统 Edge/Chrome 的 --app 窗口打开设置页（无 WebView2 时兜底）。"""
+        if self._settings_launching:
+            return
         browser = find_browser()
         if not browser:
             log("未找到 Edge/Chrome，请手动打开 " + url)
@@ -2846,8 +3014,62 @@ class App:
         self.refresh_tip()
         self.maybe_admin_tip()
         self.maybe_first_run_guide()
+        self.start_update_check()
         log("AutoPlace 已启动")
         self.tray.run()
+
+    # ---------------- 更新检查
+
+    def _update_available(self, info):
+        return bool(info and info.get("latest") and is_newer_version(info["latest"], APP_VERSION))
+
+    def _notify(self, title, text):
+        try:
+            self.tray.notify(title, text)
+        except Exception:
+            pass
+
+    def start_update_check(self, delay=6):
+        """启动后后台查一次 GitHub 最新 Release，有新版本只提示一次。"""
+        def _run():
+            time.sleep(delay)
+            info = check_update() or {}
+            latest = str(info.get("latest") or "")
+            if not latest or not is_newer_version(latest, APP_VERSION) or info.get("notified") == latest:
+                return
+            event("发现新版本 v%s（当前 v%s）" % (latest, APP_VERSION))
+            mark_update_notified(latest)
+            self._notify("AutoPlace 有新版本 v%s" % latest,
+                         "当前 v%s。右键托盘图标 →「检查更新」打开下载页。" % APP_VERSION)
+        threading.Thread(target=_run, name="autoplace-update", daemon=True).start()
+
+    def _check_update_manual(self):
+        """托盘「检查更新」：绕过缓存立即查询；有新版本直接打开下载页。"""
+        def _run():
+            info = check_update(force=True)
+            if info is None:
+                self._notify("检查更新失败", "网络不可用或 GitHub 无法访问，请稍后再试。")
+                return
+            if self._update_available(info):
+                mark_update_notified(info["latest"])
+                self._notify("发现新版本 v%s" % info["latest"],
+                             "当前 v%s，正在打开下载页。" % APP_VERSION)
+                try:
+                    webbrowser.open(info.get("url") or RELEASE_LATEST_URL)
+                except Exception:
+                    pass
+            else:
+                self._notify("已是最新版本", "当前 v%s（最新 v%s）。" % (APP_VERSION, info.get("latest") or "?"))
+        threading.Thread(target=_run, name="autoplace-update-manual", daemon=True).start()
+
+    def _close_embedded_settings(self):
+        wv = self._settings_wv
+        if wv is not None:
+            try:
+                wv.close()
+            except Exception:
+                pass
+            self._settings_wv = None
 
     def shutdown(self):
         self.stop_keepalive(disabled=True)
@@ -2861,6 +3083,7 @@ class App:
             self.tray.unregister_hotkeys(self.hotkeys)
         except Exception:
             pass
+        self._close_embedded_settings()
         try:
             self.server.stop()
         except Exception:
@@ -2880,6 +3103,7 @@ class App:
                 h.uninstall()
             except Exception:
                 pass
+        self._close_embedded_settings()
         try:
             self.server.stop()
         except Exception:

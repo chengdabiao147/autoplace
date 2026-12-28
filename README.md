@@ -47,6 +47,8 @@ Windows 10/11 · 纯 Python 标准库 · 零第三方依赖 · MIT
 - **首次启动引导**：还没配置任何规则时启动，托盘气泡提示并自动打开设置页，页顶给出「三步开始用」（右栏选程序 → 选屏/全屏 → 保存并应用）；已配置过规则的老用户不打扰
 - **开机自启一键装**：`AutoPlace.exe --install-autostart`（未提权时自动弹 UAC 提权重启自身，直接注册「登录时以最高权限运行」的计划任务）；`AutoPlace.exe --uninstall-autostart` 一键取消；源码版 `python autoplace.py --install-autostart` 同理
 - **配置导入导出**：设置页右上角导出当前配置为 JSON；导入时整份校验、覆盖生效，旧配置自动留成 `config.json.bak`
+- **设置页内置 WebView2 窗口**：用系统 WebView2 Runtime 在程序内直接显示设置页（Win11 自带；Win10 装过 Edge 就有），不依赖外部浏览器、不弹地址栏；缺少运行库或初始化失败时自动回退到 Edge/Chrome 应用窗口，再不行打印地址手动打开
+- **检查更新**：启动约 6 秒后后台查 GitHub 最新 Release（结果缓存 24 小时，只取 tag 与链接），有新版本托盘气泡提示一次；托盘右键「检查更新」可立即查询并打开下载页
 - **免 Python 打包版**：Releases 提供 `AutoPlace-v<版本>-win64.zip`（PyInstaller onedir），解压双击 `AutoPlace.exe` 即用
 - **常驻托盘**：不占任务栏，右键图标开关、改设置、看日志、退出
 - **双进程互监**：活跃进程旁边常驻一个值守进程，活跃进程崩溃或被任务管理器结束，值守在 15 秒内**原位接管**（自己变成活跃进程，不依赖再开新进程）
@@ -73,7 +75,7 @@ Windows 10/11 · 纯 Python 标准库 · 零第三方依赖 · MIT
 | 系统 | Windows 10 或 Windows 11（x64） |
 | Python | **3.9 及以上，且 `pythonw.exe` 在 PATH 里**。Windows 不预装 Python，需自己装 |
 | 显示器 | **至少两块**。单屏用不上（程序不会崩，但也没有可切换的目标） |
-| 浏览器 | Edge 或 Chrome，用来显示设置页。Windows 10/11 自带 Edge，一般无需额外安装 |
+| 设置页窗口 | 系统 WebView2 Runtime（Win11 自带，Win10 装过 Edge 即有）；不可用时回退到 Edge/Chrome，都没有则手动在任意浏览器打开 `http://127.0.0.1:<端口>/` |
 
 装 Python 时务必勾选 **Add Python to PATH**，否则 `start.bat` 会提示找不到 `pythonw.exe`。
 
@@ -305,7 +307,7 @@ SetWindowPos 到目标屏工作区 + 按需最大化
 
 副屏在开机早期可能还没被系统枚举到，这时不会直接丢弃窗口，而是 1.5 秒后重试，最多 3 次。
 
-设置页是本地 `http.server` + 单页 HTML，只监听 `127.0.0.1` 的随机端口，用独立的 Edge/Chrome profile（放在 `%LOCALAPPDATA%\AutoPlace\browser`）以应用模式打开，不污染你的浏览器，并最大化在副屏工作区。每次打开都会生成随机访问令牌，只放行带令牌的请求；全程无外部网络请求。设置页同时只保留一个窗口：再次点击托盘「设置…」会复用并置前已有窗口；启动中的连点被忽略，慢机也不会双开。设置页刷新程序列表走 30 秒缓存，只有 `/api/rescan` 才重新全量扫描；目标显示器找不到时 `events.log` 会记 `目标屏幕不存在：…`，不再静默失效。
+设置页是本地 `http.server` + 单页 HTML，只监听 `127.0.0.1` 的随机端口，默认由程序内嵌 WebView2 窗口（`webview2.py`，纯 ctypes 调用系统 WebView2 Runtime，用户数据放在 `%LOCALAPPDATA%\AutoPlace\webview2`）显示并铺满副屏工作区；检测不到 WebView2 Runtime 或初始化失败时，本次运行自动回退到 Edge/Chrome 的无地址栏应用窗口（独立 profile 放在 `%LOCALAPPDATA%\AutoPlace\browser`），再不行打印地址手动打开。每次打开都会生成随机访问令牌，只放行带令牌的请求。除启动后查一次 GitHub 最新版本号（约 6 秒后，结果缓存 24 小时；托盘「检查更新」可手动触发）外，不发起其他外部请求，更新检查也不上传本机信息。设置页同时只保留一个窗口：再次点击托盘「设置…」会复用并置前已有窗口；启动中的连点被忽略，慢机也不会双开。设置页刷新程序列表走 30 秒缓存，只有 `/api/rescan` 才重新全量扫描；目标显示器找不到时 `events.log` 会记 `目标屏幕不存在：…`，不再静默失效。
 
 ## 已知限制
 
@@ -326,7 +328,7 @@ SetWindowPos 到目标屏工作区 + 按需最大化
 正常，首次运行默认「不干预」。打开托盘右键 → 设置…，在底部把「名单外的程序默认放到」选成副屏（或主屏），或者逐行给程序指定去处，点「保存并应用」后新开的窗口才会被接管。
 
 **设置页打开是空白 / 打不开？**
-需要 Edge 或 Chrome。程序会依次查 Program Files、`%LOCALAPPDATA%` 下的用户级安装、注册表 `App Paths`，都找不到就在终端里打印 `http://127.0.0.1:<端口>/`，手动用任何浏览器打开即可。
+先看 `%LOCALAPPDATA%\AutoPlace\events.log`：若写着「内嵌 WebView2 不可用」，说明系统缺 WebView2 Runtime 或初始化失败，程序会自动改用 Edge/Chrome 窗口；两者都没有时会在终端里打印 `http://127.0.0.1:<端口>/?token=…`，复制到任意浏览器打开即可。想恢复内置窗口，装一下微软官方的 WebView2 Evergreen Runtime（Win11 一般自带）。
 
 **换了显示器，规则要重配吗？**
 不用。屏幕尺寸全部运行时读取，`primary` / `secondary` 也是按系统主显示器动态判定的。但按 `device:\\.\DISPLAYn` 绑定的规则依赖 Windows 设备编号：换接口/拆屏后编号可能变化，此时 `events.log` 会记一条 `目标屏幕不存在：…`，打开设置页重新选（或用「命名屏幕」按设备名确认）即可。
@@ -397,7 +399,7 @@ AutoPlace pins each program's windows to a chosen monitor on multi-monitor Windo
 | OS | Windows 10 / 11 (x64) |
 | Python | 3.9+ with `pythonw.exe` on `PATH` |
 | Monitors | At least two (single monitor works but has nowhere to move windows) |
-| Browser | Edge or Chrome for the settings page (Edge ships with Windows) |
+| Settings window | System WebView2 Runtime (preinstalled on Win11; comes with Edge on Win10). Falls back to an Edge/Chrome app window, then to a manually opened URL |
 
 ### Quick start
 
@@ -411,7 +413,7 @@ cd autoplace
 pythonw autoplace.py
 ```
 
-Or double-click `start.bat`. On first run nothing is moved: `default_target` starts as `none`; pick targets in the settings page and click **Save & apply** (保存并应用). Config and runtime files live in `%LOCALAPPDATA%\AutoPlace` (`config.json`, `user_moved.json`, `events.log`, `browser\`), so the program directory can be read-only (e.g. `C:\Program Files`).
+Or double-click `start.bat`. On first run nothing is moved: `default_target` starts as `none`; pick targets in the settings page and click **Save & apply** (保存并应用). Config and runtime files live in `%LOCALAPPDATA%\AutoPlace` (`config.json`, `user_moved.json`, `events.log`, `webview2\`, `browser\`), so the program directory can be read-only (e.g. `C:\Program Files`). The settings page opens in a built-in WebView2 window when the WebView2 Runtime is available; tray **检查更新** checks the latest GitHub release (checked once per 24 h in the background on startup).
 
 ### Configuration (`%LOCALAPPDATA%\AutoPlace\config.json`)
 
@@ -461,7 +463,9 @@ Or double-click `start.bat`. On first run nothing is moved: `default_target` sta
 | `watchdog.alive` / `watchdog.pid` | standby process heartbeat (15 s) and pid |
 | `disabled.flag` | present after tray Quit; standby will not relaunch |
 | `events.log` | startup / takeover / crash / move failures, rolls at 200 KB |
-| `browser\` | isolated Edge/Chrome profile for the settings page |
+| `webview2\` | WebView2 user data for the built-in settings window |
+| `browser\` | isolated Edge/Chrome profile when falling back to a browser window |
+| `update_check.json` | last GitHub release check (cached 24 h; only tag and release URL) |
 
 The active lock is a named mutex; standby attempts to acquire it and take over when the active process is gone or its heartbeat is stale (>90 s). Autostart can be a HKCU `Run` entry (normal privileges) or a scheduled task at logon with highest privileges (needed to move elevated app windows); **Restart as administrator** from the tray sets up the task, and the manual one-shot paste commands (no script files) are in [manual · 开机自启](docs/使用手册.md#开机自启).
 

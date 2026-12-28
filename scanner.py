@@ -21,7 +21,7 @@ import os
 import re
 import string
 import winreg
-from ctypes import byref, c_void_p, POINTER
+from ctypes import POINTER, byref, c_void_p
 from pathlib import Path
 
 import winapi
@@ -861,7 +861,6 @@ def from_apps_folder():
                 if "!" not in aumid:
                     continue
                 key = UWP_PREFIX + aumid.lower()
-                parsing_for_path = ""
             if _should_skip(display):
                 continue
             if pl.endswith(".exe"):

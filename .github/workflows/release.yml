@@ -1,0 +1,47 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 校验 tag 与 APP_VERSION 一致
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path autoplace.py -Pattern '^APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+          if ("v$ver" -ne "${{ github.ref_name }}") {
+            throw "tag ${{ github.ref_name }} 与 autoplace.py 的 APP_VERSION ($ver) 不一致"
+          }
+      - name: 安装 PyInstaller
+        run: python -m pip install pyinstaller
+      - name: 打包 exe 与 zip
+        run: python tools/build_exe.py --zip
+      - name: 生成源码包与手册附件
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          git archive --format=zip -o "dist/AutoPlace-source-v$ver.zip" HEAD
+          Copy-Item "docs/使用手册.docx" "dist/AutoPlace-v$ver-manual.docx"
+      - name: 创建 GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          gh release create "${{ github.ref_name }}" `
+            "dist/AutoPlace-v$ver-win64.zip" `
+            "dist/AutoPlace-v$ver-manual.docx" `
+            "dist/AutoPlace-source-v$ver.zip" `
+            --title "AutoPlace ${{ github.ref_name }}" `
+            --generate-notes

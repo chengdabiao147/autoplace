@@ -16,14 +16,14 @@ UI_FILE = os.path.join(BASE, "ui.html")
 
 
 class _Handler(BaseHTTPRequestHandler):
-    server_version = "AutoPlace/1.4"
+    server_version = "AutoPlace"
 
-    # 由外部注入的回调
-    get_state = None
-    apply_config = None
-    rescan = None
+    # 由外部注入的回调（默认值仅为类型占位，实际都由 SettingsServer.start 覆盖）
+    get_state = staticmethod(lambda: {})
+    apply_config = staticmethod(lambda data: False)
+    rescan = staticmethod(lambda: [])
     restart_admin = None
-    export_config = None
+    export_config = staticmethod(lambda: {})
     import_config = None
     update_scan_dirs = None
     diagnose = None
@@ -32,7 +32,7 @@ class _Handler(BaseHTTPRequestHandler):
     adopt_orphan = None
     token = ""
 
-    def log_message(self, fmt, *args):
+    def log_message(self, format, *args):
         pass  # 不往控制台刷日志
 
     def _authorized(self):
@@ -196,7 +196,7 @@ class SettingsServer:
     def __init__(self, get_state, apply_config, rescan,
                  restart_admin=None, export_config=None, import_config=None,
                  update_scan_dirs=None, diagnose=None, undo_config=None,
-                 diagnostics=None, adopt_orphan=None):
+                 diagnostics=None, adopt_orphan=None, version=""):
         self._get_state = get_state
         self._apply = apply_config
         self._rescan = rescan
@@ -208,6 +208,7 @@ class SettingsServer:
         self._undo_config = undo_config
         self._diagnostics = diagnostics
         self._adopt_orphan = adopt_orphan
+        self.version = version
         self.httpd = None
         self.port = 0
         self.token = ""
@@ -220,6 +221,7 @@ class SettingsServer:
 
         self.token = secrets.token_urlsafe(24)
         handler = type("Handler", (_Handler,), {
+            "server_version": "AutoPlace/" + self.version if self.version else "AutoPlace",
             "token": self.token,
             "get_state": staticmethod(lambda: self._get_state()),
             "apply_config": staticmethod(lambda d: self._apply(d)),
