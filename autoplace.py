@@ -782,13 +782,15 @@ def _ps(command, timeout=40):
 
 
 _TASK_CACHE = (0.0, False)   # (检查时刻, 是否有计划任务)
+_TASK_REFRESHING = False     # 后台刷新中，避免重复起 PowerShell
 TASK_CACHE_SEC = 15
 
 
 def task_installed(force=False):
     """开机自启是否已交给计划任务（只有它带得了管理员权限）。
 
-    结果缓存 15 秒：托盘右键菜单每次打开都会问，同步跑 PowerShell 会卡 1 秒以上。
+    注意：未命中缓存时会同步跑 PowerShell（实测 2 秒左右），
+    界面/托盘路径不要直接调用，改用 autostart_installed()。
     """
     global _TASK_CACHE
     now = time.time()
@@ -806,6 +808,23 @@ def task_installed(force=False):
         val = False
     _TASK_CACHE = (time.time(), val)
     return val
+
+
+def _refresh_task_cache_async():
+    """后台线程刷新计划任务缓存，不阻塞调用方（右键菜单弹出等）。"""
+    global _TASK_REFRESHING
+    if _TASK_REFRESHING:
+        return
+    _TASK_REFRESHING = True
+
+    def _run():
+        global _TASK_REFRESHING
+        try:
+            task_installed(force=True)
+        finally:
+            _TASK_REFRESHING = False
+
+    threading.Thread(target=_run, name="autoplace-task-cache", daemon=True).start()
 
 
 def install_task():
@@ -898,7 +917,14 @@ def set_autostart(enable):
 
 
 def autostart_installed():
-    if task_installed():
+    """开机自启状态（托盘菜单/界面路径用）：只读缓存与注册表，绝不阻塞。
+
+    计划任务缓存过期时交给后台线程去刷（PowerShell 查询约 2 秒），
+    本次先用旧值，下次取即为最新。
+    """
+    if time.time() - _TASK_CACHE[0] >= TASK_CACHE_SEC:
+        _refresh_task_cache_async()
+    if _TASK_CACHE[1]:
         return True
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
@@ -3008,7 +3034,11 @@ class App:
             errs.append("拖动监听失败")
         self._tray_error = "、".join(errs)
         if self.engine.cfg.get("autostart", False):
-            set_autostart(True)          # 幂等刷新，保证自启命令跟当前启动方式一致
+            # 幂等刷新，保证自启命令跟当前启动方式一致；后台做，不拖慢启动
+            threading.Thread(target=set_autostart, args=(True,), daemon=True,
+                             name="autoplace-autostart-sync").start()
+        else:
+            _refresh_task_cache_async()   # 预热计划任务状态，右键菜单不再同步查
         if "--debug" not in sys.argv and "--no-watchdog" not in sys.argv:
             self.start_keepalive()
         self.refresh_tip()

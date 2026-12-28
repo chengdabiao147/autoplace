@@ -792,5 +792,38 @@ class UpdateCheckTest(unittest.TestCase):
                 autoplace.UPDATE_CACHE_FILE = old_file
 
 
+class AutostartCacheTest(unittest.TestCase):
+    def test_autostart_installed_does_not_block_menu(self):
+        """菜单取开机自启状态不能同步跑 PowerShell（实测约 2 秒），必须只读缓存并后台刷新。"""
+        started = threading.Event()
+        release = threading.Event()
+        orig_task = autoplace.task_installed
+        orig_cache = autoplace._TASK_CACHE
+        orig_refreshing = autoplace._TASK_REFRESHING
+
+        def slow_task(force=False):
+            started.set()
+            release.wait(2.0)
+            return False
+
+        try:
+            autoplace._TASK_CACHE = (0.0, False)
+            autoplace._TASK_REFRESHING = False
+            autoplace.task_installed = slow_task
+            t0 = time.perf_counter()
+            autoplace.autostart_installed()
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 0.2, "autostart_installed 阻塞了 %.2f 秒" % elapsed)
+            self.assertTrue(started.wait(1.0), "缓存过期后应在后台触发刷新")
+        finally:
+            release.set()
+            deadline = time.time() + 2
+            while autoplace._TASK_REFRESHING and time.time() < deadline:
+                time.sleep(0.01)
+            autoplace.task_installed = orig_task
+            autoplace._TASK_CACHE = orig_cache
+            autoplace._TASK_REFRESHING = orig_refreshing
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
