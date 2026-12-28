@@ -379,6 +379,7 @@ AutoPlace pins each program's windows to a chosen monitor on multi-monitor Windo
 - **Place on show**: hooks `EVENT_OBJECT_SHOW` and `EVENT_OBJECT_NAMECHANGE`, placing windows as soon as they appear (typically within 0.4 s).
 - **Per-program rules**: `weixin.exe → primary`, `msedge.exe → secondary`; optional `title` / `cmdline` / `path` conditions split instances of the same exe (e.g. by Edge profile); `uwp:<AUMID>` covers Store apps; rules can be a list of condition-ordered rules. A built-in **multi-rule editor** (click 编辑 on any configured row) lets you add/remove rules, edit conditions and reorder them with ↑↓ — single rule ↔ list is converted automatically.
 - **Named monitors**: top-of-page shows **physical resolutions** (e.g. `1920×1080`); name monitors by Windows device (`\\.\DISPLAY1`, `\\.\DISPLAY2`, …); targets support `primary` / `secondary` / `none` / `left` / `right` / `top` / `bottom` / `monitor:N` / `device:\\.\DISPLAYn`.
+- **Bilingual UI (中文 / English)**: pick **界面语言** at the top of the settings page (or set `"language": "en"` in `config.json`); the settings page, tray menu, balloons and event log all switch together (default Chinese).
 - **Two-column settings UI**: left = configured rules, right = unconfigured programs (scanned from running windows, manually added paths, Start Menu and Desktop shortcuts, Uninstall registry, shallow scans of Program Files and other fixed drives, and `shell:AppsFolder`). Pick a target and 全屏 on the right and save — it moves to the left and applies instantly. Store/system apps from “All apps” are **hidden by default** (~60 % of scan entries); tick **显示系统/商店应用** to show them. A **manually add** row (添加程序… / 添加文件夹…, stored in `scan_dirs`, shown as removable chips) covers portable apps the scan cannot find. The bottom **最近事件** card shows the last 15 `events.log` lines (newest first, auto-refreshed). Follows system light/dark theme; only one settings window ever opens.
 - **Coexistence with other window tools**: `ignore_titles`, `ignore_cmdlines`, and `sweep_pullback: false` (watchdog only handles new windows).
 - **User intent wins**: windows dragged/resized by hand are remembered in `user_moved.json` (`exe|title`, up to 200 entries, **no expiry** — kept across restarts until cleared from the tray menu).
@@ -392,7 +393,7 @@ AutoPlace pins each program's windows to a chosen monitor on multi-monitor Windo
 - **One-command autostart**: `AutoPlace.exe --install-autostart` (self-elevates via UAC when needed, then registers a highest-privilege logon scheduled task); remove with `AutoPlace.exe --uninstall-autostart`. Same for the source build: `python autoplace.py --install-autostart`.
 - **Config import / export**: export the active config as JSON from the settings header; importing validates the whole file, replaces the config, and keeps the previous one as `config.json.bak`.
 - **Prebuilt exe**: `AutoPlace-v<version>-win64.zip` on Releases (PyInstaller onedir), no Python required.
-- **Tray menu**: Settings…, Reload config, Clear manual-position memory, View log, Enable auto-placement, Start at login, Restart as administrator (when not elevated), Quit.
+- **Tray menu**: Settings…, Reload config, Clear manual-position memory, View log, Enable auto-placement, Start at login, Check for updates, Restart as administrator (when not elevated), Quit.
 
 ### Requirements
 
@@ -422,6 +423,7 @@ Or double-click `start.bat`. On first run nothing is moved: `default_target` sta
 ```json
 {
   "enabled": true,
+  "language": "zh",
   "default_target": "secondary",
   "default_maximize": true,
   "rules": {
@@ -446,6 +448,7 @@ Or double-click `start.bat`. On first run nothing is moved: `default_target` sta
 }
 ```
 
+- `language`: `zh` (default) or `en` — UI language for the settings page, tray menu, balloons and event log.
 - `recheck_ms`: two check timestamps (ms, ascending) applied only after a window was actually moved.
 - `small_window_ratio` / `small_window_size`: small-window thresholds; rules may override with `small_window: true/false`.
 - `scan_dirs`: custom scan paths added from the settings page (exe files and/or folders); listed as removable chips there.
