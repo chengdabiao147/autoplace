@@ -24,6 +24,7 @@ import winreg
 from ctypes import POINTER, byref, c_void_p
 from pathlib import Path
 
+import i18n
 import winapi
 
 ole32 = ctypes.WinDLL("ole32")
@@ -984,17 +985,17 @@ def monitor_summary():
             "work_height": m["wh"],
             "device": m["device"],
             "stable": m.get("stable") or "",
-            "label": f"{'主屏' if m['primary'] else '副屏'} {m['w']}×{m['h']}",
+            "label": f"{i18n.t('主屏' if m['primary'] else '副屏')} {m['w']}×{m['h']}",
         })
     return out
 
 
 if __name__ == "__main__":
-    print("=== 显示器 ===")
+    print(i18n.t("=== 显示器 ==="))
     for m in monitor_summary():
         print(" ", m["label"], m["device"], f"({m['width']}x{m['height']})")
     apps = scan_all()
-    print(f"=== 应用 {len(apps)} 个 ===")
+    print(i18n.t(f"=== 应用 {len(apps)} 个 ==="))
     for a in apps[:50]:
-        flag = "[运行中]" if a["running"] else ""
+        flag = i18n.t("[运行中]") if a["running"] else ""
         print(f"  {a['name'][:40]:42s} {a['exe'][:30]:32s} {a['source']:10s} {flag}")

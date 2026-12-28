@@ -11,6 +11,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import i18n
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 UI_FILE = os.path.join(BASE, "ui.html")
 
@@ -59,6 +61,9 @@ class _Handler(BaseHTTPRequestHandler):
             pass
 
     def _json(self, obj, code=200):
+        # error 字段是直接给设置页 toast 显示的，按当前界面语言翻译
+        if isinstance(obj, dict) and isinstance(obj.get("error"), str):
+            obj = dict(obj, error=i18n.t(obj["error"]))
         self._send(code, json.dumps(obj, ensure_ascii=False))
 
     def do_GET(self):
@@ -81,7 +86,7 @@ class _Handler(BaseHTTPRequestHandler):
                     html = f.read()
                 self._send(200, html, "text/html; charset=utf-8")
             except OSError:
-                self._send(500, "ui.html 缺失", "text/plain; charset=utf-8")
+                self._send(500, i18n.t("ui.html 缺失"), "text/plain; charset=utf-8")
             return
         if path == "/api/state":
             try:
@@ -146,7 +151,7 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 data = json.loads(raw.decode("utf-8"))
                 if self.import_config is None:
-                    raise RuntimeError("当前版本不支持导入")
+                    raise RuntimeError(i18n.t("当前版本不支持导入"))
                 self._json(self.import_config(data))
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
@@ -168,7 +173,7 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 data = json.loads(raw.decode("utf-8"))
                 if self.adopt_orphan is None:
-                    raise RuntimeError("当前版本不支持该操作")
+                    raise RuntimeError(i18n.t("当前版本不支持该操作"))
                 self._json(self.adopt_orphan(data))
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
@@ -177,7 +182,7 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 data = json.loads(raw.decode("utf-8"))
                 if self.update_scan_dirs is None:
-                    raise RuntimeError("当前版本不支持自定义扫描目录")
+                    raise RuntimeError(i18n.t("当前版本不支持自定义扫描目录"))
                 self._json(self.update_scan_dirs(data))
             except Exception as e:
                 self._json({"ok": False, "error": str(e)})
@@ -234,7 +239,7 @@ class SettingsServer:
                 lambda d: self._import_config(d) if self._import_config else {"ok": False}),
             "update_scan_dirs": staticmethod(
                 lambda d: self._update_scan_dirs(d) if self._update_scan_dirs
-                else {"ok": False, "error": "当前版本不支持自定义扫描目录"}),
+                else {"ok": False, "error": i18n.t("当前版本不支持自定义扫描目录")}),
             "diagnose": staticmethod(
                 lambda: self._diagnose() if self._diagnose else {"windows": []}),
             "undo_config": staticmethod(
@@ -244,7 +249,7 @@ class SettingsServer:
                                         if self._diagnostics else {})),
             "adopt_orphan": staticmethod(
                 lambda d: (self._adopt_orphan(d) if self._adopt_orphan
-                           else {"ok": False, "error": "当前版本不支持"})),
+                           else {"ok": False, "error": i18n.t("当前版本不支持")})),
         })
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.httpd.daemon_threads = True

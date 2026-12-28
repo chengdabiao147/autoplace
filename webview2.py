@@ -28,6 +28,7 @@ from ctypes import (
     wintypes,
 )
 
+import i18n
 import winapi
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -270,7 +271,7 @@ class SettingsWindow:
         wc.lpszClassName = WND_CLASS
         user32.RegisterClassExW(byref(wc))   # 重复注册返回 0，忽略
         l, t, r, b = self.work or (0, 0, 1280, 800)
-        hwnd = user32.CreateWindowExW(0, WND_CLASS, "AutoPlace 设置",
+        hwnd = user32.CreateWindowExW(0, WND_CLASS, i18n.t("AutoPlace 设置"),
                                       WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                       l, t, r - l, b - t, None, None, hinst, None)
         if not hwnd:

@@ -6,6 +6,7 @@
     python tools/test_logic.py
     python -m unittest discover -s tools -p "test_logic.py"
 """
+import os
 import sys
 import threading
 import time
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import autoplace  # noqa: E402
+import i18n  # noqa: E402
 
 
 def mon(index, device, primary, rect):
@@ -823,6 +825,70 @@ class AutostartCacheTest(unittest.TestCase):
             autoplace.task_installed = orig_task
             autoplace._TASK_CACHE = orig_cache
             autoplace._TASK_REFRESHING = orig_refreshing
+
+
+class I18nTest(unittest.TestCase):
+    def test_translate_exact_and_template(self):
+        old = i18n.get_language()
+        try:
+            i18n.set_language("zh")
+            self.assertEqual(i18n.t("主进程启动 pid=123"), "主进程启动 pid=123")
+            i18n.set_language("en")
+            self.assertEqual(i18n.t("设置…"), "Settings…")
+            self.assertEqual(i18n.t("主进程启动 pid=123"), "Main process started, pid=123")
+            self.assertEqual(i18n.t("巡检移动 3 个窗口"), "Patrol moved 3 window(s)")
+            self.assertEqual(
+                i18n.t("无法移动 foo.exe 的窗口：系统拒绝写入（错误 5），窗口可能由受保护进程托管"),
+                "Could not move window of foo.exe: Access denied (error 5); "
+                "the window may be hosted by a protected process")
+            self.assertEqual(i18n.t("删除计划任务 AutoPlace：成功"), "Scheduled task AutoPlace deleted")
+            self.assertEqual(i18n.t("删除计划任务 AutoPlace：boom"),
+                             "Failed to delete scheduled task AutoPlace: boom")
+            self.assertEqual(i18n.t("活跃进程 42 心跳停止 15s，准备接管"),
+                             "Active process 42 heartbeat stopped for 15s, taking over")
+            self.assertEqual(i18n.t("计划任务：已创建，登录时以管理员权限启动"),
+                             "Scheduled task: created; runs with administrator rights at logon")
+            # 已翻译的英文再次调用不变（幂等）
+            self.assertEqual(i18n.t("Main process started, pid=123"), "Main process started, pid=123")
+        finally:
+            i18n.set_language(old)
+
+    def test_merge_config_language(self):
+        old = i18n.get_language()
+        try:
+            cfg = autoplace._merge_config(autoplace._default_config(), {"language": "en"})
+            self.assertEqual(cfg["language"], "en")
+            self.assertEqual(i18n.get_language(), "en")
+            cfg = autoplace._merge_config(autoplace._default_config(), {"language": "xx"})
+            self.assertEqual(cfg["language"], "zh")
+            cfg = autoplace._merge_config(autoplace._default_config(), {})
+            self.assertEqual(cfg["language"], "zh")
+        finally:
+            i18n.set_language(old)
+
+    def test_switch_language_rotates_events(self):
+        import tempfile
+        old = i18n.get_language()
+        old_log = autoplace.EVENTS_LOG
+        with tempfile.TemporaryDirectory() as td:
+            autoplace.EVENTS_LOG = os.path.join(td, "events.log")
+            try:
+                i18n.set_language("zh")
+                autoplace.event("旧语言事件")
+                autoplace.switch_language("zh", "en")
+                self.assertEqual(i18n.get_language(), "en")
+                self.assertTrue(os.path.exists(autoplace.EVENTS_LOG + ".old"))
+                with open(autoplace.EVENTS_LOG, encoding="utf-8") as f:
+                    lines = [x for x in f.read().splitlines() if x.strip()]
+                self.assertEqual(len(lines), 1)
+                self.assertIn("Interface language switched to English", lines[0])
+                # 相同语言不算切换
+                autoplace.switch_language("en", "en")
+                with open(autoplace.EVENTS_LOG, encoding="utf-8") as f:
+                    self.assertEqual(len([x for x in f.read().splitlines() if x.strip()]), 1)
+            finally:
+                autoplace.EVENTS_LOG = old_log
+                i18n.set_language(old)
 
 
 if __name__ == "__main__":

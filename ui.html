@@ -289,11 +289,11 @@
   }
   .badge.live { background: var(--ok-soft); color: var(--ok); }
   .badge.pending { background: var(--field); color: var(--muted); }
-  td.sel, th.sel { width: 142px; }
+  td.sel, th.sel { width: 168px; }
   td.ti, th.ti { width: 92px; }
   td.ti input { width: 100%; padding: 4px 8px; min-height: 30px; font-size: 11px; background-color: var(--field); border-radius: 11px; }
-  td.max, th.max { width: 62px; }
-  td.act, th.act { width: 96px; }
+  td.max, th.max { width: 96px; }
+  td.act, th.act { width: 116px; }
   td.act { text-align: right; white-space: nowrap; }
   td.act button.mini { padding: 3px 7px; font-size: 11.5px; }
   td.act button + button { margin-left: 4px; }
@@ -478,6 +478,11 @@
         <span class="track"></span>
         <span>启用自动定位</span>
       </label>
+      <span class="card-desc" style="margin-left:8px">界面语言</span>
+      <select id="language" style="width:auto;min-width:104px">
+        <option value="zh">中文</option>
+        <option value="en">English</option>
+      </select>
     </div>
     <div class="row">
       <label class="fl">名单外的程序默认放到</label>
@@ -628,6 +633,95 @@
 <div class="toast" id="toast"></div>
 
 <script>
+const I18N_EN = {"按程序把窗口固定到指定屏幕 · 保存后立即生效": "Pin each program's windows to the screen you choose · changes apply on save", "运行中": "Running", "命名屏幕": "Name screens", "导出配置": "Export config", "导入配置": "Import config", "把当前配置导出为 JSON 文件": "Export the current config as a JSON file", "从 JSON 文件导入配置（覆盖当前配置）": "Import config from a JSON file (overwrites the current config)", "全局默认": "Global defaults", "左栏选「默认」的程序，以及所有未配置程序，都跟随这里": "Programs set to \"Default\" on the left, and all unconfigured programs, follow these settings", "启用自动定位": "Enable auto-placement", "名单外的程序默认放到": "Other programs go to", "默认全屏": "Fullscreen by default", "巡检纠偏": "Patrol & correct", "关掉后只管新窗口，不拽回被外部工具移走的窗口": "When off, only new windows are handled; windows moved by other tools are left alone", "给每块屏起个好记的名字，规则按 Windows 设备名绑定，换排列或同分辨率都不会错位": "Give each screen a friendly name. Rules bind to the Windows device name, so rearranging screens or matching resolutions never breaks them", "界面语言": "Interface language", "中文": "Chinese", "高级：排除规则、小窗判定与隐藏项": "Advanced: exclusions, small-window rules and hidden items", "忽略标题包含": "Ignore titles containing", "忽略命令行包含": "Ignore command lines containing", "逗号分隔，如 我的工作台 · 运行看板": "Comma-separated, e.g. My Dashboard · Live Board", "逗号分隔，如 --user-data-dir=...other-tool": "Comma-separated, e.g. --user-data-dir=...other-tool", "小窗面积阈值": "Small-window area ratio", "小窗宽高上限": "Small-window max size", "已隐藏程序": "Hidden programs", "0 项": "0 items", "恢复全部隐藏": "Restore all hidden", "搜索左右两栏的程序名或 exe…": "Search programs or exe names in both columns…", "重新扫描": "Rescan", "从 Windows「所有应用」列表扫到的系统组件与商店应用默认收起": "System components and Store apps scanned from the Windows Apps list are hidden by default", "显示系统/商店应用": "Show system/Store apps", "扫描列表里找不到的程序：": "Program not found in the list:", "填入 exe 的完整路径，加入右侧未配置列表": "Enter a full exe path to add it to the unconfigured list on the right", "添加程序…": "Add program…", "把一个文件夹加入扫描范围（绿色软件目录等）": "Add a folder to the scan scope (e.g. portable app folders)", "添加文件夹…": "Add folder…", "查看当前窗口为什么命中/没命中规则": "See why the current windows match or miss rules", "规则诊断": "Rule diagnostics", "导出脱敏诊断信息（不含路径、标题、程序名）": "Export sanitized diagnostics (no paths, titles or program names)", "导出诊断包": "Export diagnostics", "撤销上一次保存的配置修改": "Undo the last saved config change", "撤销上次修改": "Undo last change", "快捷键：Ctrl+Alt+1 当前窗口→主屏，Ctrl+Alt+2 →副屏，Ctrl+Alt+3 最大化": "Hotkeys: Ctrl+Alt+1 current window → primary, Ctrl+Alt+2 → secondary, Ctrl+Alt+3 maximize", "已配置规则": "Configured rules", "打开设置页先看这里": "Start here", "程序": "Program", "打开在": "Target screen", "仅标题包含": "Title match", "全屏": "Fullscreen", "操作": "Actions", "未配置程序": "Unconfigured programs", "选好目标屏 / 是否全屏 → 点「保存并应用」自动进左栏": "Pick a target screen / fullscreen → click \"Save & Apply\" to move it to the left", "最近事件": "Recent events", "启动、复活、移动失败与错误记录，最新在最上面": "Starts, revivals, move failures and errors; newest first", "刷新": "Refresh", "编辑规则": "Edit rules", "关闭": "Close", "同一条规则里的条件需同时满足；从上到下先命中先用，都不命中走全局默认": "Conditions in a rule must all match; rules are tried top-down; if none match, global defaults apply", "添加一条": "Add rule", "取消": "Cancel", "应用": "Apply", "多规则编辑": "Multi-rule editor", "右栏选好目标屏和是否全屏后点保存即可；未保存前的改动不会落盘": "Pick a target screen and fullscreen option on the right, then save; unsaved changes are not written to disk", "放弃改动": "Discard changes", "保存并应用": "Save & Apply", "屏幕别名": "Screen alias", "默认": "Default", "主屏": "Primary", "副屏": "Secondary", "下屏": "Lower", "上屏": "Upper", "右屏": "Right", "左屏": "Left", "屏幕": "Screen", "不干预": "Leave alone", "主屏左侧": "Left of primary", "主屏右侧": "Right of primary", "主屏上方": "Above primary", "主屏下方": "Below primary", "默认（跟随{0}）": "Default (follows {0})", "已停用": "Disabled", "自动定位运行中": "Auto-placement running", "检测到": "Detected", "以管理员身份运行，AutoPlace 当前权限不足，无法移动这些窗口。": "running as administrator; AutoPlace lacks permission to move these windows.", "AutoPlace 当前以普通权限运行，部分以管理员身份运行的程序（如游戏加速器）窗口无法移动。": "AutoPlace is running without administrator rights; windows of some elevated programs (e.g. game boosters) cannot be moved.", "以管理员身份重启": "Restart as administrator", "知道了": "Got it", "三步开始用：": "Get started in 3 steps:", "① 在右栏「未配置程序」找到要固定的程序（找不到就点「添加程序…」填 exe 路径）→ ② 给它选「打开在」哪块屏，需要的话把「全屏」也选上 → ③ 点底部「保存并应用」。": "① Find the program to pin under \"Unconfigured programs\" on the right (or click \"Add program…\" and enter its exe path) → ② choose where it \"Opens on\", and turn on \"Fullscreen\" if needed → ③ click \"Save & Apply\" at the bottom.", "未扫描到": "Not found", "含命令行/路径条件": "Has command line/path conditions", "{0} 条规则": "{0} rule(s)", "共 {0} 条条件，按顺序先命中先用；点「编辑」可增删、改条件或调顺序": "{0} condition(s), tried top-down; click \"Edit\" to add, remove, reorder or change conditions", "多规则 / 条件编辑": "Edit rules & conditions", "多规则 / 条件编辑（标题、命令行、路径、顺序）": "Edit rules & conditions (title, command line, path, order)", "编辑": "Edit", "移除": "Remove", "留空 = 全部窗口": "Empty = all windows", "还没有已配置的规则": "No rules configured yet", "在右栏选好目标屏，点底部「保存并应用」即可": "Pick a target screen on the right and click \"Save & Apply\"", "当前没有规则，点「添加一条」新建；直接应用等同移除该程序的规则": "No rules yet; click \"Add rule\" to create one. Applying now removes this program's rules", "规则 {0}": "Rule {0}", "上移（优先匹配）": "Move up (higher priority)", "下移": "Move down", "删除": "Delete", "布局": "Layout", "默认（跟随全屏开关）": "Default (follows the fullscreen switch)", "最大化": "Maximize", "铺满工作区": "Fill work area", "保持尺寸居中": "Keep size, centered", "铺满整屏（盖任务栏）": "Fill screen (covers taskbar)", "左半屏": "Left half", "右半屏": "Right half", "上半屏": "Top half", "下半屏": "Bottom half", "左上": "Top left", "右上": "Top right", "左下": "Bottom left", "右下": "Bottom right", "自定义 rect": "Custom rect", "目标缺失回退": "Fallback if target missing", "不回退": "No fallback", "窗口处于独占/无边框全屏时是否也移动（默认不动，避免黑闪）": "Whether to move windows that are in exclusive/borderless fullscreen (off by default to avoid black flashes)", "全屏时": "When fullscreen", "不移动（默认）": "Don't move (default)", "允许移动": "Allow moving", "强制最大化": "Force maximize", "忽略小窗判定": "Ignore small-window check", "启用这条规则": "Enable this rule", "延时": "Delay", "标题包含": "Title contains", "留空 = 不限制；支持 * ? 通配符": "Empty = any; supports * and ? wildcards", "窗口类": "Window class", "留空 = 不限制，如 CabinetWClass 或 Chrome_WidgetWin_*": "Empty = any, e.g. CabinetWClass or Chrome_WidgetWin_*", "命令行包含": "Command line contains", "留空 = 不限制，如 --user-data-dir=...work": "Empty = any, e.g. --user-data-dir=...work", "路径包含": "Path contains", "留空 = 不限制，如 D:\\Games\\": "Empty = any, e.g. D:\\Games\\", "x,y,w,h（像素或百分比），如 0,0,50%,100%": "x,y,w,h (pixels or percentages), e.g. 0,0,50%,100%", "全屏（最大化）": "Fullscreen (maximized)", "已更新 {0} 条规则，点「保存并应用」后生效": "Updated {0} rule(s); click \"Save & Apply\" to apply", "规则已更新，点「保存并应用」后生效": "Rules updated; click \"Save & Apply\" to apply", "{0}（另收起 {1} 个系统/商店应用）": "{0} ({1} system/Store apps hidden)", "没有未配置的程序": "No unconfigured programs", "还有 {0} 个系统/商店应用已收起，勾选上方「显示系统/商店应用」可查看": "{0} system/Store apps hidden; tick \"Show system/Store apps\" above to view", "最近打开 {0} 次": "Opened {0} times recently", "待保存": "Unsaved", "选择目标屏…": "Choose screen…", "按上面选的目标屏（未选则副屏）立即加入已配置规则": "Add to configured rules now with the target above (secondary if none)", "采纳": "Adopt", "从扫描列表隐藏": "Hide from scan list", "隐藏": "Hide", "已采纳 {0} → {1}": "Adopted {0} → {1}", "采纳失败：{0}": "Adopt failed: {0}", "未知错误": "Unknown error", "已隐藏，可在「高级 → 恢复全部隐藏」找回": "Hidden; restore it under Advanced → Restore all hidden", "{0} 项": "{0} items", "{0} 项：{1}": "{0} items: {1}", "{0} 项：{1} …": "{0} items: {1} …", "未手动添加": "None added", "从扫描列表移除": "Remove from scan list", "操作失败": "Operation failed", "操作失败：{0}": "Operation failed: {0}", "已加入扫描，共 {0} 个程序": "Added to scan; {0} programs in total", "已从扫描列表移除": "Removed from scan list", "暂无事件记录": "No events yet", "已保存，{0} 个程序已加入左栏并生效": "Saved; {0} program(s) added to the left and applied", "已保存，规则立即生效": "Saved; rules applied immediately", "保存失败：{0}": "Save failed: {0}", "正在扫描…": "Scanning…", "扫描完成，共 {0} 个程序": "Scan complete; {0} programs", "输入程序 exe 的完整路径（资源管理器地址栏可复制）：\n例如 D:\\Games\\Foo\\Foo.exe": "Enter the full path of the exe (copy it from Explorer's address bar):\nfor example D:\\Games\\Foo\\Foo.exe", "输入要额外扫描的文件夹路径：\n例如 D:\\GreenApps\\MyTool": "Enter a folder to scan as well:\nfor example D:\\GreenApps\\MyTool", "刷新事件失败：{0}": "Failed to refresh events: {0}", "已发起管理员重启，请在 UAC 弹窗中点「是」；本页稍后会断开": "Restart requested; click \"Yes\" in the UAC prompt. This page will disconnect shortly.", "重启失败：UAC 被拒绝，或当前账户不在管理员组": "Restart failed: UAC denied or this account is not an administrator", "重启失败：{0}": "Restart failed: {0}", "已恢复全部隐藏项，点「保存并应用」后生效": "All hidden items restored; click \"Save & Apply\" to apply", "已导出当前生效的配置": "Current config exported", "导入将覆盖当前全部配置（旧配置自动保留为 config.json.bak），继续？": "Import will overwrite the entire config (the old config is kept as config.json.bak). Continue?", "已导入配置：{0} 条规则，立即生效": "Config imported: {0} rule(s), applied immediately", "导入失败：{0}": "Import failed: {0}", "诊断失败：{0}": "Diagnostics failed: {0}", "{0} 个窗口 · {1} 条规则": "{0} windows · {1} rules", "(无标题)": "(untitled)", "窗口类 {0}": "Window class {0}", "当前没有可诊断的顶层窗口": "No top-level windows to diagnose", "设置页窗口，不参与定位": "Settings window; not managed", "在忽略名单 ignore_exe 中": "In the ignore_exe list", "命中规则，但处于全屏保护（不移动）": "Rule matched, but fullscreen protection is active (not moved)", "命中规则但目标为「不干预」": "Rule matched; target is \"Leave alone\"", "命中规则 → {0}": "Rule matched → {0}", "未命中规则，默认不干预": "No rule matched; default is leave alone", "未命中规则，全屏保护": "No rule matched; fullscreen protection", "未命中规则，走默认 → {0}": "No rule matched; using default → {0}", "（用户手动拖过，已豁免）": " (manually moved by user, exempt)", "已导出脱敏诊断包": "Sanitized diagnostics exported", "已撤销上次配置修改": "Last config change undone", "撤销失败：{0}": "Undo failed: {0}", "没有可撤销的记录": "Nothing to undo", "语言切换将在保存并应用后生效": "Language changes apply after saving"};
+
+// ---------- 中英双语：中文原文为键，英文为值（后端等价实现见 i18n.py） ----------
+let LANG = "zh";
+const I18N_FRAG = [
+  ["主屏", "Primary"], ["副屏", "Secondary"], ["下屏", "Lower"], ["上屏", "Upper"],
+  ["右屏", "Right"], ["左屏", "Left"],
+  ["（用户手动拖过，已豁免）", " (manually moved by user, exempt)"],
+];
+let _i18nRe = null;
+function _i18nInit() {
+  if (_i18nRe) return;
+  const keys = Object.keys(I18N_EN).filter(k => /\{\d+\}/.test(k));
+  keys.sort((a, b) => b.length - a.length);
+  _i18nRe = keys.map(k => {
+    const parts = k.split(/\{(\d+)\}/);
+    let src = "";
+    for (let i = 0; i < parts.length; i++) {
+      if (i % 2 === 0) src += parts[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      else src += "(.+?)";
+    }
+    return [new RegExp("^" + src + "$", "s"), I18N_EN[k]];
+  });
+}
+function i18nTranslate(s, depth) {
+  if (!s || LANG !== "en" || !/[\u4e00-\u9fff]/.test(s)) return s;
+  const ex = I18N_EN[s];
+  if (ex !== undefined && !/\{\d+\}/.test(s)) return ex;
+  _i18nInit();
+  depth = depth || 0;
+  if (depth < 3) {
+    for (let i = 0; i < _i18nRe.length; i++) {
+      const m = _i18nRe[i][0].exec(s);
+      if (m) {
+        return _i18nRe[i][1].replace(/\{(\d+)\}/g, (_, gi) => {
+          const g = m[+gi + 1];
+          return g === undefined ? "" : i18nTranslate(g, depth + 1);
+        });
+      }
+    }
+  }
+  for (let i = 0; i < I18N_FRAG.length; i++) {
+    if (s.indexOf(I18N_FRAG[i][0]) >= 0) s = s.split(I18N_FRAG[i][0]).join(I18N_FRAG[i][1]);
+  }
+  return s;
+}
+function T(s) { return LANG === "en" ? i18nTranslate(String(s)) : s; }
+function _i18nText(node) {
+  const v = node.nodeValue;
+  if (!v || !/[\u4e00-\u9fff]/.test(v)) return;
+  const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(v);
+  if (!m || !m[2]) return;
+  const out = i18nTranslate(m[2]);
+  if (out !== m[2]) node.nodeValue = m[1] + out + m[3];
+}
+function _i18nAttr(el) {
+  ["title", "placeholder", "aria-label"].forEach(a => {
+    const v = el.getAttribute && el.getAttribute(a);
+    if (v && /[\u4e00-\u9fff]/.test(v)) {
+      const out = i18nTranslate(v);
+      if (out !== v) el.setAttribute(a, out);
+    }
+  });
+}
+function i18nTree(root) {
+  if (LANG !== "en" || !root) return;
+  if (root.nodeType === 3) { _i18nText(root); return; }
+  if (root.querySelectorAll) root.querySelectorAll("[title],[placeholder],[aria-label]").forEach(_i18nAttr);
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+  const nodes = [];
+  while (w.nextNode()) nodes.push(w.currentNode);
+  nodes.forEach(_i18nText);
+  document.title = i18nTranslate(document.title);
+}
+let _i18nRaf = 0;
+function scheduleI18n() {
+  if (LANG !== "en" || _i18nRaf) return;
+  _i18nRaf = requestAnimationFrame(() => { _i18nRaf = 0; i18nTree(document.body); });
+}
+function setLang(lang) {
+  LANG = lang === "en" ? "en" : "zh";
+  document.documentElement.lang = LANG === "en" ? "en" : "zh-CN";
+  if (LANG === "en") i18nTree(document.body);
+}
+new MutationObserver(scheduleI18n).observe(document.body, {
+  subtree: true, childList: true, characterData: true,
+  attributes: true, attributeFilter: ["title", "placeholder", "aria-label"],
+});
+
 const TOKEN = new URLSearchParams(location.search).get("token") || "";
 let STATE = { monitors: [], apps: [], config: {}, orphans: [] };
 let DRAFT = { rules: {}, hidden: new Set(), pending: {}, pendingMax: {}, monitor_names: {}, scan_dirs: [] };
@@ -1159,6 +1253,7 @@ function renderAll() {
   renderHiddenInfo();
   renderScanDirs();
   renderEvents(STATE.events || []);
+  scheduleI18n();
 }
 
 // ---------- 手动添加扫描路径 ----------
@@ -1238,6 +1333,8 @@ async function loadState() {
     scan_dirs: Array.isArray(STATE.config.scan_dirs) ? [...STATE.config.scan_dirs] : [],
   };
   const cfg = STATE.config || {};
+  setLang(cfg.language === "en" ? "en" : "zh");
+  document.getElementById("language").value = LANG;
   document.getElementById("enabled").checked = !!cfg.enabled;
   document.getElementById("defaultMax").checked = cfg.default_maximize === true;
   document.getElementById("sweepPullback").checked = cfg.sweep_pullback !== false;
@@ -1252,6 +1349,13 @@ async function loadState() {
   document.getElementById("defaultTarget").innerHTML = "";   // 让下拉按新配置重建
   renderNameRows();
   renderAll();
+  scheduleI18n();
+  try {
+    if (sessionStorage.getItem("ap_saved") === "1") {
+      sessionStorage.removeItem("ap_saved");
+      toast(T("已保存，规则立即生效"));
+    }
+  } catch (e) { /* ignore */ }
 }
 
 function collect() {
@@ -1285,6 +1389,7 @@ function collect() {
       Number(document.getElementById("smallH").value) || 400,
     ],
     rules: clone(DRAFT.rules),
+    language: document.getElementById("language").value,
   };
 }
 
@@ -1301,7 +1406,14 @@ async function save() {
     STATE.config = Object.assign({}, STATE.config, body);
     DRAFT.pending = {};
     DRAFT.pendingMax = {};
+    if ((body.language === "en" ? "en" : "zh") !== LANG) {
+      // 语言切换：整页重载，静态文案按新语言从头渲染
+      try { sessionStorage.setItem("ap_saved", "1"); } catch (e) { /* ignore */ }
+      location.reload();
+      return;
+    }
     renderAll();
+    scheduleI18n();
     toast(pendingCount ? `已保存，${pendingCount} 个程序已加入左栏并生效` : "已保存，规则立即生效");
   } else {
     toast("保存失败：" + (j.error || "未知错误"), true);
@@ -1320,7 +1432,7 @@ async function rescan() {
 
 function toast(msg, err) {
   const t = document.getElementById("toast");
-  t.textContent = msg;
+  t.textContent = T(msg);
   t.className = "toast show" + (err ? " err" : "");
   clearTimeout(t._h);
   t._h = setTimeout(() => { t.className = "toast"; }, 2400);
@@ -1328,6 +1440,9 @@ function toast(msg, err) {
 
 document.getElementById("q").addEventListener("input", () => { syncVisibleRows(); renderAll(); });
 document.getElementById("save").addEventListener("click", save);
+document.getElementById("language").addEventListener("change", () => {
+  toast("语言切换将在保存并应用后生效");
+});
 document.getElementById("rescan").addEventListener("click", rescan);
 document.getElementById("reload").addEventListener("click", loadState);
 document.getElementById("showSystem").addEventListener("change", (e) => {
@@ -1335,11 +1450,11 @@ document.getElementById("showSystem").addEventListener("change", (e) => {
   renderUnconfigured();
 });
 document.getElementById("addProgram").addEventListener("click", () => {
-  const p = prompt("输入程序 exe 的完整路径（资源管理器地址栏可复制）：\n例如 D:\\Games\\Foo\\Foo.exe");
+  const p = prompt(T("输入程序 exe 的完整路径（资源管理器地址栏可复制）：\n例如 D:\\Games\\Foo\\Foo.exe"));
   if (p && p.trim()) updateScanDir("add", p.trim());
 });
 document.getElementById("addScanDir").addEventListener("click", () => {
-  const p = prompt("输入要额外扫描的文件夹路径：\n例如 D:\\GreenApps\\MyTool");
+  const p = prompt(T("输入要额外扫描的文件夹路径：\n例如 D:\\GreenApps\\MyTool"));
   if (p && p.trim()) updateScanDir("add", p.trim());
 });
 document.getElementById("refreshEvents").addEventListener("click", async () => {
@@ -1460,7 +1575,7 @@ document.getElementById("importFile").addEventListener("change", async (e) => {
   const f = e.target.files && e.target.files[0];
   e.target.value = "";
   if (!f) return;
-  if (!confirm("导入将覆盖当前全部配置（旧配置自动保留为 config.json.bak），继续？")) return;
+  if (!confirm(T("导入将覆盖当前全部配置（旧配置自动保留为 config.json.bak），继续？"))) return;
   try {
     const text = await f.text();
     const r = await api("/api/config/import", {

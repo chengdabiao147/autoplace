@@ -28,6 +28,8 @@ from ctypes import (
     wintypes,
 )
 
+import i18n
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -1445,7 +1447,7 @@ class Tray:
                 return 0
             if msg == self.taskbar_created:
                 # Explorer 重启后图标会消失，必须重新注册
-                self.icon_ok, self.icon_err = self._add_icon(self._last_tip or "AutoPlace 运行中")
+                self.icon_ok, self.icon_err = self._add_icon(self._last_tip or i18n.t("AutoPlace 运行中"))
                 return 0
             if msg == WM_CLOSE:
                 self.stop()
@@ -1458,15 +1460,21 @@ class Tray:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _popup(self):
-        """菜单项由外部 build_menu() 提供：(id, label, checked|None)。
+        """菜单项为 (label, checked) 或 (cmd, label, checked)。
 
+        cmd 是命令标识（回调里用，不随语言变化），label 是显示文本（可为译文）；
         checked=None 表示分隔线或禁用项；用 TPM_RETURNCMD 避免阻塞消息循环。
         """
         items = self.on_command("menu") or []
         menu = user32.CreatePopupMenu()
         cmds = {}
         nid = 100
-        for label, checked in items:
+        for it in items:
+            if len(it) == 3:
+                cmd, label, checked = it
+            else:
+                label, checked = it
+                cmd = label
             if label == "-":
                 user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
                 continue
@@ -1476,7 +1484,7 @@ class Tray:
             elif checked:
                 flags |= MF_CHECKED
             user32.AppendMenuW(menu, flags, nid, label)
-            cmds[nid] = label
+            cmds[nid] = cmd
             nid += 1
 
         pt = POINT()

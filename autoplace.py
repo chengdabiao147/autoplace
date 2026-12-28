@@ -26,6 +26,7 @@ import winreg
 BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 
+import i18n  # noqa: E402
 import scanner  # noqa: E402
 import webui  # noqa: E402
 import webview2  # noqa: E402
@@ -136,11 +137,13 @@ DEFAULT_CONFIG = {
     "small_window_size": [520, 400],   # 低于此宽高也按小窗处理（照顾 4K 屏）
     "recheck_ms": [120, 900],
     "autostart": False,
+    "language": "zh",        # 界面语言："zh" 中文 / "en" 英文
 }
 
 
 def log(msg):
     """诊断信息。pythonw 下没有 stdout，直接丢就没人看得到，所以落文件。"""
+    msg = i18n.t(msg)
     if sys.stdout is not None:
         try:
             print(msg, flush=True)
@@ -157,6 +160,7 @@ NO_WINDOW = 0x08000000
 
 def event(msg):
     """只记启动 / 复活 / 退出 / 崩溃，单文件 200KB 滚动。"""
+    msg = i18n.t(msg)
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
         if os.path.exists(EVENTS_LOG) and os.path.getsize(EVENTS_LOG) > 200 * 1024:
@@ -187,6 +191,26 @@ def read_recent_events(limit=15, path=None, max_bytes=64 * 1024):
     if start > 0 and lines:
         lines = lines[1:]     # 第一行可能从半截开始
     return [ln for ln in lines if ln.strip()][-limit:]
+
+
+def _rotate_events_log():
+    """切换界面语言后把旧语言的事件挪到 events.log.old，最近事件从新语言重新记。"""
+    try:
+        if os.path.exists(EVENTS_LOG) and os.path.getsize(EVENTS_LOG) > 0:
+            os.replace(EVENTS_LOG, EVENTS_LOG + ".old")
+    except OSError:
+        pass
+
+
+def switch_language(old_lang, new_lang):
+    """配置里的 language 变了：切换翻译、轮转旧语言事件，并记一条切换记录。"""
+    old = i18n.normalize_lang(old_lang)
+    new = i18n.normalize_lang(new_lang)
+    if old == new:
+        return
+    i18n.set_language(new)
+    _rotate_events_log()
+    event("界面语言已切换：English" if new == "en" else "界面语言已切换：中文")
 
 
 # ---------------------------------------------------------------- 版本与更新检查
@@ -628,7 +652,7 @@ CONFIG_KEYS = (
     "config_version", "enabled", "default_target", "default_maximize", "rules",
     "ignore_exe", "hidden_exe", "scan_dirs", "monitor_names", "ignore_titles",
     "ignore_cmdlines", "sweep_pullback", "small_window_ratio", "small_window_size",
-    "recheck_ms", "autostart",
+    "recheck_ms", "autostart", "language",
 )
 
 
@@ -697,6 +721,10 @@ def _merge_config(cfg, data):
         except (TypeError, ValueError):
             pass
     cfg["recheck_ms"] = _normalize_recheck(data.get("recheck_ms"))
+    lang = data.get("language")
+    if isinstance(lang, str) and lang.strip().lower() in ("zh", "en"):
+        cfg["language"] = lang.strip().lower()
+    i18n.set_language(cfg.get("language"))
     return cfg
 
 
@@ -936,6 +964,7 @@ def autostart_installed():
 
 def _cli_say(msg):
     """命令行子命令的输出：有控制台就打印，没有（pythonw / 窗口化 exe）弹提示框。"""
+    msg = i18n.t(msg)
     try:
         log(msg)
     except Exception:
@@ -2110,6 +2139,8 @@ class Engine:
         cfg = copy.deepcopy(self.cfg)
         if "enabled" in data and isinstance(data["enabled"], bool):
             cfg["enabled"] = data["enabled"]
+        if isinstance(data.get("language"), str) and data["language"].strip().lower() in ("zh", "en"):
+            cfg["language"] = data["language"].strip().lower()
         if "default_target" in data:
             if not _valid_target(data["default_target"]):
                 log(f"保存被拒绝：无效的默认目标屏 {data['default_target']!r}")
@@ -2154,6 +2185,8 @@ class Engine:
             self._push_cfg_history(old_cfg)
         dirs_changed = cfg.get("scan_dirs") != self.cfg.get("scan_dirs")
         self.cfg = cfg
+        if cfg.get("language") != old_cfg.get("language"):
+            switch_language(old_cfg.get("language"), cfg.get("language"))
         if dirs_changed:
             self._apps_ts = 0.0        # 扫描目录变了，下次取列表重新扫
         # 保存后立刻重排一次现存窗口，并清掉提权/去抖/不可最大化缓存
@@ -2229,6 +2262,8 @@ class Engine:
             raise RuntimeError("写入配置失败，已保留原配置")
         self._push_cfg_history(old_cfg)
         self.cfg = cfg
+        if cfg.get("language") != old_cfg.get("language"):
+            switch_language(old_cfg.get("language"), cfg.get("language"))
         self._apps_ts = 0.0          # 导入可能带了新的 scan_dirs
         self.unmovable_exes.clear()
         self.recent.clear()
@@ -2263,7 +2298,10 @@ class Engine:
             return {"ok": False, "error": "写入配置失败，原配置未动"}
         self.cfg_history.pop()
         self._save_cfg_history()
+        old_lang = self.cfg.get("language")
         self.cfg = cfg
+        if old_lang != cfg.get("language"):
+            switch_language(old_lang, cfg.get("language"))
         self._apps_ts = 0.0
         self.unmovable_exes.clear()
         self.recent.clear()
@@ -2449,7 +2487,7 @@ class App:
             adopt_orphan=self.engine.adopt_orphan,
             version=APP_VERSION,
         )
-        self.tray = winapi.Tray("AutoPlace 运行中", self.on_command)
+        self.tray = winapi.Tray(i18n.t("AutoPlace 运行中"), self.on_command)
         self.hook = winapi.ShowHook(self.engine.on_show)
         self.move_hook = winapi.UserMoveHook(self.engine.on_user_move)
         # 全局快捷键：Ctrl+Alt+1/2/3（被占用则自动跳过，不影响其它功能）
@@ -2543,28 +2581,31 @@ class App:
 
     def on_command(self, cmd):
         if cmd == "menu":
+            self.refresh_tip()
+            enabled = bool(self.engine.cfg.get("enabled"))
+            state = "已启用" if enabled else "已暂停"
             items = [
-                ("AutoPlace " + ("已启用" if self.engine.cfg.get("enabled") else "已暂停"), None),
+                ("AutoPlace " + state, "AutoPlace " + i18n.t(state), None),
                 ("-", None),
-                (MENU_SETTINGS, None),
-                (MENU_RESET, None),
-                (MENU_CLEAR_MOVED, None),
-                (MENU_LOGS, None),
-                (MENU_CHECK_UPDATE, None),
+                (MENU_SETTINGS, i18n.t(MENU_SETTINGS), None),
+                (MENU_RESET, i18n.t(MENU_RESET), None),
+                (MENU_CLEAR_MOVED, i18n.t(MENU_CLEAR_MOVED), None),
+                (MENU_LOGS, i18n.t(MENU_LOGS), None),
+                (MENU_CHECK_UPDATE, i18n.t(MENU_CHECK_UPDATE), None),
                 ("-", None),
-                (MENU_FG_PRIMARY + "  (Ctrl+Alt+1)", None),
-                (MENU_FG_SECONDARY + "  (Ctrl+Alt+2)", None),
-                (MENU_FG_MAX + "  (Ctrl+Alt+3)", None),
+                (MENU_FG_PRIMARY, i18n.t(MENU_FG_PRIMARY) + "  (Ctrl+Alt+1)", None),
+                (MENU_FG_SECONDARY, i18n.t(MENU_FG_SECONDARY) + "  (Ctrl+Alt+2)", None),
+                (MENU_FG_MAX, i18n.t(MENU_FG_MAX) + "  (Ctrl+Alt+3)", None),
                 ("-", None),
-                (MENU_TOGGLE, bool(self.engine.cfg.get("enabled"))),
-                (MENU_PAUSE_1H, None),
-                (MENU_UNDO, None),
-                (MENU_AUTOSTART, autostart_installed()),
+                (MENU_TOGGLE, i18n.t(MENU_TOGGLE), enabled),
+                (MENU_PAUSE_1H, i18n.t(MENU_PAUSE_1H), None),
+                (MENU_UNDO, i18n.t(MENU_UNDO), None),
+                (MENU_AUTOSTART, i18n.t(MENU_AUTOSTART), autostart_installed()),
             ]
             # 只有普通权限时才提示提权：提权后才能挪动以管理员运行的程序
             if not winapi.self_elevated():
-                items += [("-", None), (MENU_ADMIN, None)]
-            items += [("-", None), (MENU_QUIT, None)]
+                items += [("-", None), (MENU_ADMIN, i18n.t(MENU_ADMIN), None)]
+            items += [("-", None), (MENU_QUIT, i18n.t(MENU_QUIT), None)]
             return items
         if cmd == "show":
             self.open_settings()
@@ -2713,11 +2754,12 @@ class App:
     def refresh_tip(self):
         """按当前状态刷新托盘图标与提示：暂停=灰，异常=橙，正常=品牌蓝。"""
         if not self.engine.cfg.get("enabled"):
-            self.tray.set_state("paused", "AutoPlace 已暂停")
+            self.tray.set_state("paused", i18n.t("AutoPlace 已暂停"))
         elif getattr(self, "_tray_error", ""):
-            self.tray.set_state("error", "AutoPlace 异常：" + self._tray_error)
+            why = i18n.join_labels(self._tray_error.split("、"))
+            self.tray.set_state("error", i18n.t("AutoPlace 异常：%s" % why))
         else:
-            self.tray.set_state("running", "AutoPlace 运行中")
+            self.tray.set_state("running", i18n.t("AutoPlace 运行中"))
 
     def restart_as_admin(self, from_http=False):
         """发起管理员重启：先起提权实例，再退自己（新实例会等锁，不会降级成值守）。
@@ -2752,9 +2794,9 @@ class App:
             return
         try:
             self.tray.notify(
-                "AutoPlace 以普通权限运行",
-                "以管理员身份运行的程序（如部分游戏加速器）窗口无法移动。"
-                "右键托盘图标 →「以管理员身份重启」即可。")
+                i18n.t("AutoPlace 以普通权限运行"),
+                i18n.t("以管理员身份运行的程序（如部分游戏加速器）窗口无法移动。"
+                       "右键托盘图标 →「以管理员身份重启」即可。"))
         except Exception:
             pass
         try:
@@ -2782,8 +2824,8 @@ class App:
             return
         try:
             self.tray.notify(
-                "AutoPlace 已启动：先配置一个程序吧",
-                "默认所有窗口都保持原位。已打开设置页：右栏选程序 → 选屏幕（可选全屏）→ 点「保存并应用」。")
+                i18n.t("AutoPlace 已启动：先配置一个程序吧"),
+                i18n.t("默认所有窗口都保持原位。已打开设置页：右栏选程序 → 选屏幕（可选全屏）→ 点「保存并应用」。"))
         except Exception:
             pass
         t = threading.Timer(1.2, self.open_settings)
@@ -3055,7 +3097,7 @@ class App:
 
     def _notify(self, title, text):
         try:
-            self.tray.notify(title, text)
+            self.tray.notify(i18n.t(title), i18n.t(text))
         except Exception:
             pass
 
