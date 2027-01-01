@@ -16,6 +16,14 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+# CI（windows-latest）标准输出为 cp1252，中文会抛 UnicodeEncodeError；无法编码的字符退化为 ?
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None:
+        try:
+            _stream.reconfigure(encoding="cp1252", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
